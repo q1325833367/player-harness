@@ -140,6 +140,7 @@ pub struct SessionRuntime {
     pub session_id: String,
     pub manifest: GameManifest,
     pub risk_cfg: RiskGovernorConfig,
+    escalation_wakeup: Mutex<Option<Arc<tokio::sync::Notify>>>,
     state: Mutex<SessionState>,
 }
 
@@ -195,6 +196,7 @@ impl SessionRuntime {
             session_id: hs.session_id,
             manifest: hs.manifest,
             risk_cfg,
+            escalation_wakeup: Mutex::new(None),
             state: Mutex::new(SessionState {
                 lease: ControlLeaseState::Fast,
                 active_fast_handles: HashMap::new(),
@@ -204,6 +206,12 @@ impl SessionRuntime {
                 active_stance: None,
             }),
         }))
+    }
+
+    /// Registers an external single-flight main-loop wakeup so Fast Brain escalations delegate
+    /// to the host loop's single Slow Brain instead of spawning a concurrent 2nd Slow Brain call.
+    pub async fn set_escalation_wakeup(&self, notify: Arc<tokio::sync::Notify>) {
+        *self.escalation_wakeup.lock().await = Some(notify);
     }
 
     pub async fn lease_state(&self) -> ControlLeaseState {
@@ -663,6 +671,22 @@ impl SessionRuntime {
                     .await;
             }
 
+            // Single-flight delegation: when an external main loop owns Slow Brain execution
+            // (e.g., `player-bridge`), wake it immediately instead of spawning a duplicate
+            // concurrent Slow Brain turn that can double-click a dismissed modal.
+            if let Some(wakeup) = self.escalation_wakeup.lock().await.clone() {
+                {
+                    let mut st = self.state.lock().await;
+                    self.set_lease_locked(
+                        &mut st,
+                        ControlLeaseState::Fast,
+                        "escalation_delegated_to_main_loop",
+                    );
+                }
+                wakeup.notify_waiters();
+                return Ok(DecisionHandlingOutcome::EscalatedToSlowBrain { reason });
+            }
+
             // Wake slow brain asynchronously/directly with taint-separated context + scoped memory recall
             let untrusted = frame
                 .untrusted_fields
@@ -675,9 +699,10 @@ impl SessionRuntime {
                 .unwrap_or_default();
             let recalled_memories = {
                 if let Ok(mem) = self.player.memory.lock() {
-                    mem.recall_for_deliberation(
+                    mem.recall_for_deliberation_layered(
                         &frame.context_id,
                         Some(&self.manifest.game_id),
+                        32,
                         4,
                         4,
                     )

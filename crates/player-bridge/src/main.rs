@@ -1308,6 +1308,9 @@ async fn mount_cartridge_entry(
         last_acked_seq,
     )
     .await?;
+    session
+        .set_escalation_wakeup(signals.event_wakeup.clone())
+        .await;
     tracing::info!(
         player_id = %session.player.player_id,
         game_id = %session.manifest.game_id,
