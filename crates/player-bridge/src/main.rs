@@ -694,21 +694,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let delib_started = Instant::now();
+            let pre_delib_high_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
+            let mut aborted_for_high_event = false;
             let delib_outcome = {
                 let sd_fut = shutdown_notify.notified();
+                let hi_fut = signals.high_urgency_notify.notified();
                 tokio::pin!(sd_fut);
+                tokio::pin!(hi_fut);
                 sd_fut.as_mut().enable();
+                hi_fut.as_mut().enable();
                 if shutdown.load(Ordering::Acquire) {
+                    None
+                } else if signals.high_urgency_event_gen.load(Ordering::Acquire)
+                    != pre_delib_high_gen
+                {
+                    aborted_for_high_event = true;
                     None
                 } else {
                     tokio::select! {
                         biased;
                         _ = &mut sd_fut => None,
+                        _ = &mut hi_fut => {
+                            aborted_for_high_event = true;
+                            None
+                        }
                         res = slow_brain.deliberate(&req) => Some(res),
                     }
                 }
             };
+            if aborted_for_high_event {
+                let elapsed_ms = delib_started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    tick,
+                    elapsed_ms,
+                    "aborted stale slow-brain deliberation on High-urgency OGAP event; re-observing immediately"
+                );
+                continue;
+            }
             let Some(delib_res) = delib_outcome else {
                 break;
             };
@@ -856,10 +879,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     let notified = signals.action_result_notify.notified();
+                    let hi_fut = signals.high_urgency_notify.notified();
                     let sd_fut = shutdown_notify.notified();
                     tokio::pin!(notified);
+                    tokio::pin!(hi_fut);
                     tokio::pin!(sd_fut);
                     notified.as_mut().enable();
+                    hi_fut.as_mut().enable();
                     sd_fut.as_mut().enable();
                     if shutdown.load(Ordering::Acquire)
                         || signals.all_handles_settled(&accepted_handles)
@@ -871,6 +897,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::select! {
                         biased;
                         _ = &mut sd_fut => { break; }
+                        _ = &mut hi_fut => {
+                            tracing::info!("breaking action settle early on High-urgency OGAP event");
+                            break;
+                        }
                         _ = tokio::time::sleep(settle_deadline - now) => { break; }
                         _ = &mut notified => {}
                     }

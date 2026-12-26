@@ -37,86 +37,60 @@ pub trait HttpJsonTransport: Send + Sync {
     ) -> Result<(u16, String)>;
 }
 
-/// Persistent HTTP/2 keep-alive JSON POST transport (reuses TLS + TCP connections across
-/// calls, cutting Fast Brain cloud RTT in half vs cold per-call process spawns).
-/// Automatically falls back to `SystemCurlTransport` if the keep-alive worker fails to start.
+/// Native Rust HTTP/2 + TLS keep-alive JSON POST transport with explicit proxy support
+/// (reuses TCP + TLS connections across calls, cutting Fast Brain cloud RTT without any
+/// external Node.js subprocess or `NODE_USE_ENV_PROXY` runtime version dependency).
 pub struct KeepAliveHttpTransport {
     proxy_url: Option<String>,
-    worker: tokio::sync::Mutex<Option<KeepAliveWorker>>,
-    fallback: SystemCurlTransport,
+    clients: std::sync::Mutex<HashMap<Option<String>, reqwest::Client>>,
 }
-
-struct KeepAliveWorker {
-    child: tokio::process::Child,
-    stdin: tokio::process::ChildStdin,
-    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
-}
-
-const KEEP_ALIVE_WORKER_JS: &str = r#"
-const rl = require('readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', async (line) => {
-  if (!line.trim()) return;
-  try {
-    const req = JSON.parse(line);
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), req.timeout_ms || 4000);
-    const res = await fetch(req.url, {
-      method: 'POST',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, req.headers || {}),
-      body: JSON.stringify(req.body),
-      signal: ctrl.signal,
-      redirect: 'manual'
-    });
-    clearTimeout(t);
-    const text = await res.text();
-    process.stdout.write(JSON.stringify({ ok: true, status: res.status, text }) + '\n');
-  } catch (e) {
-    process.stdout.write(JSON.stringify({ ok: false, error: String(e && e.message || e) }) + '\n');
-  }
-});
-"#;
 
 impl KeepAliveHttpTransport {
     pub fn new(proxy_url: Option<String>) -> Self {
         Self {
-            proxy_url,
-            worker: tokio::sync::Mutex::new(None),
-            fallback: SystemCurlTransport,
+            proxy_url: proxy_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            clients: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    fn spawn_worker(&self, proxy_override: Option<&str>) -> std::io::Result<KeepAliveWorker> {
-        let mut cmd = Command::new("node");
-        cmd.arg("-e")
-            .arg(KEEP_ALIVE_WORKER_JS)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if let Some(p) = proxy_override.or(self.proxy_url.as_deref())
-            && !p.trim().is_empty()
-        {
-            let trimmed = p.trim();
-            cmd.env("NODE_USE_ENV_PROXY", "1")
-                .env("HTTP_PROXY", trimmed)
-                .env("HTTPS_PROXY", trimmed)
-                .env("ALL_PROXY", trimmed);
+    fn client_for_proxy(&self, proxy_override: Option<&str>) -> Result<reqwest::Client> {
+        let key: Option<String> = proxy_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.proxy_url.clone());
+
+        let mut map = self
+            .clients
+            .lock()
+            .map_err(|_| HarnessError::Adapter("keep-alive client pool mutex poisoned".into()))?;
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("missing worker stdin"))?;
-        let stdout = tokio::io::BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| std::io::Error::other("missing worker stdout"))?,
-        );
-        Ok(KeepAliveWorker {
-            child,
-            stdin,
-            stdout,
-        })
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10));
+
+        if let Some(ref p) = key {
+            let proxy = reqwest::Proxy::all(p)
+                .map_err(|e| HarnessError::Adapter(format!("invalid proxy url '{p}': {e}")))?;
+            builder = builder.proxy(proxy);
+        } else {
+            // Do not silently inherit host env proxies when caller explicitly passed None
+            // (prevents local loopback unit-test servers from being routed through an outbound proxy).
+            builder = builder.no_proxy();
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| HarnessError::Adapter(format!("build http client failed: {e}")))?;
+        map.insert(key, client.clone());
+        Ok(client)
     }
 }
 
@@ -130,73 +104,27 @@ impl HttpJsonTransport for KeepAliveHttpTransport {
         timeout_ms: u64,
         proxy_url: Option<&str>,
     ) -> Result<(u16, String)> {
-        use tokio::io::AsyncBufReadExt;
-        let mut guard = self.worker.lock().await;
-        if guard.is_none() {
-            match self.spawn_worker(proxy_url) {
-                Ok(w) => *guard = Some(w),
-                Err(_) => {
-                    drop(guard);
-                    return self
-                        .fallback
-                        .post_json(url, headers, body, timeout_ms, proxy_url)
-                        .await;
-                }
-            }
-        }
-        let mut hdr_map = serde_json::Map::new();
+        let client = self.client_for_proxy(proxy_url)?;
+        let mut req = client
+            .post(url)
+            .timeout(Duration::from_millis(timeout_ms.max(100)))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(body);
+
         for (k, v) in headers {
-            hdr_map.insert(k.clone(), Value::String(v.clone()));
-        }
-        let req_line = serde_json::to_string(&json!({
-            "url": url,
-            "headers": hdr_map,
-            "body": body,
-            "timeout_ms": timeout_ms
-        }))? + "\n";
-
-        let worker = guard.as_mut().expect("worker initialized");
-        if worker.stdin.write_all(req_line.as_bytes()).await.is_err()
-            || worker.stdin.flush().await.is_err()
-        {
-            let _ = worker.child.kill().await;
-            *guard = None;
-            drop(guard);
-            return self
-                .fallback
-                .post_json(url, headers, body, timeout_ms, proxy_url)
-                .await;
+            req = req.header(k.as_str(), v.as_str());
         }
 
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(
-            Duration::from_millis(timeout_ms + 1000),
-            worker.stdout.read_line(&mut line),
-        )
-        .await;
-
-        match read_res {
-            Ok(Ok(n)) if n > 0 => {
-                let parsed: Value = serde_json::from_str(line.trim()).map_err(|e| {
-                    HarnessError::Adapter(format!("keep-alive worker invalid json: {e}"))
-                })?;
-                if parsed["ok"].as_bool() == Some(true) {
-                    let status = parsed["status"].as_u64().unwrap_or(0) as u16;
-                    let text = parsed["text"].as_str().unwrap_or("").to_string();
-                    Ok((status, text))
-                } else {
-                    Err(HarnessError::Adapter(format!(
-                        "keep-alive http error: {}",
-                        parsed["error"].as_str().unwrap_or("unknown")
-                    )))
-                }
-            }
-            _ => {
-                let _ = worker.child.kill().await;
-                *guard = None;
-                Err(HarnessError::Adapter("keep-alive http worker timed out".into()))
-            }
-        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| HarnessError::Adapter(format!("keep-alive http error: {e}")))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| HarnessError::Adapter(format!("keep-alive http read body error: {e}")))?;
+        Ok((status, text))
     }
 }
 
@@ -924,8 +852,12 @@ impl CliRpcSlowBrain {
                         )));
                     }
                 }
+                Some("auto_retry_start") => {
+                    tracing::warn!(provider = %provider_tag, event = %trimmed, "slow-brain rpc upstream retry started");
+                }
                 Some("agent_end") => {
                     if v.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                        tracing::warn!(provider = %provider_tag, "slow-brain rpc turn willRetry=true");
                         continue;
                     }
                     handle.turns_used = turn_id;
@@ -2116,5 +2048,45 @@ for raw in sys.stdin:
             "expected persistent worker PID reuse across turns"
         );
         assert_eq!(r2.usage.as_ref().map(|u| u.total_tokens), Some(60));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_http_transport_posts_json_and_headers_without_node() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let has_key = req_str.to_ascii_lowercase().contains("x-test-key: secret123");
+                let body = if has_key {
+                    r#"{"ok":true,"echo":"keepalive"}"#
+                } else {
+                    r#"{"ok":false}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let tr = KeepAliveHttpTransport::new(None);
+        let url = format!("http://{addr}/v1beta/decisions");
+        let hdrs = vec![("x-test-key".into(), "secret123".into())];
+        for _ in 0..2 {
+            let (status, txt) = tr
+                .post_json(&url, &hdrs, &json!({"hello": "world"}), 3000, None)
+                .await
+                .expect("native reqwest post");
+            assert_eq!(status, 200);
+            assert!(txt.contains("keepalive"), "got {txt}");
+        }
+        server.await.unwrap();
     }
 }

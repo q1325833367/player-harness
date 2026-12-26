@@ -220,6 +220,7 @@ struct ActionOutcomeLedger {
 #[derive(Clone)]
 pub(crate) struct BridgeSignals {
     pub event_wakeup: Arc<tokio::sync::Notify>,
+    pub high_urgency_notify: Arc<tokio::sync::Notify>,
     pub event_gen: Arc<AtomicU64>,
     pub high_urgency_event_gen: Arc<AtomicU64>,
     pub last_event_seq: Arc<AtomicU64>,
@@ -232,6 +233,7 @@ impl BridgeSignals {
     pub fn new() -> Self {
         Self {
             event_wakeup: Arc::new(tokio::sync::Notify::new()),
+            high_urgency_notify: Arc::new(tokio::sync::Notify::new()),
             event_gen: Arc::new(AtomicU64::new(0)),
             high_urgency_event_gen: Arc::new(AtomicU64::new(0)),
             last_event_seq: Arc::new(AtomicU64::new(0)),
@@ -248,6 +250,7 @@ impl BridgeSignals {
         self.event_gen.fetch_add(1, Ordering::Release);
         if is_high_urgency {
             self.high_urgency_event_gen.fetch_add(1, Ordering::Release);
+            self.high_urgency_notify.notify_waiters();
             self.action_result_notify.notify_waiters();
         }
         self.event_wakeup.notify_waiters();
