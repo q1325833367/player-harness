@@ -502,10 +502,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // Snapshot event generations BEFORE `observe()` so events arriving mid-deliberation or
-        // during settle are NEVER swallowed by settle waits or `idle_ms` sleeps.
+        // Snapshot event generation BEFORE `observe()` so events arriving mid-deliberation or
+        // during settle are NEVER swallowed by `idle_ms` sleeps.
         let tick_obs_event_gen = signals.event_gen.load(Ordering::Acquire);
-        let tick_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
         let mut action_sig = String::new();
         let mut did_productive_action = false;
         let mut in_terminal_scene = false;
@@ -832,8 +831,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Dynamic settle wait: track exact accepted handles up to summed manifest duration
-            // (clamped [400ms, 15000ms]), breaking early if a High-urgency event arrives.
+            // (clamped [400ms, 15000ms]), breaking early ONLY if a NEW High-urgency event arrives
+            // AFTER actions were dispatched (never on a stale event from during deliberation, which
+            // previously broke settle 0.01ms after `pick_modal_0` was accepted and double-clicked it).
             if !accepted_handles.is_empty() {
+                let post_act_high_event_gen =
+                    signals.high_urgency_event_gen.load(Ordering::Acquire);
                 let budget_ms =
                     compute_settle_budget_ms(&current.session.manifest, &accepted_handles);
                 let settle_deadline =
@@ -842,7 +845,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    if signals.high_urgency_event_gen.load(Ordering::Acquire) != tick_high_event_gen
+                    if signals.high_urgency_event_gen.load(Ordering::Acquire)
+                        != post_act_high_event_gen
                     {
                         tracing::info!("breaking action settle early on High-urgency OGAP event");
                         break;
@@ -860,7 +864,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if shutdown.load(Ordering::Acquire)
                         || signals.all_handles_settled(&accepted_handles)
                         || signals.high_urgency_event_gen.load(Ordering::Acquire)
-                            != tick_high_event_gen
+                            != post_act_high_event_gen
                     {
                         break;
                     }
