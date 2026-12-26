@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use ogap_protocol::{DecisionFrame, SequenceStep};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::error::{HarnessError, Result};
@@ -732,6 +732,253 @@ impl SlowBrainProvider for CliSubprocessSlowBrain {
 
         let raw = String::from_utf8_lossy(&output.stdout);
         parse_cli_slow_brain_output(&raw, &self.cfg.provider_tag)
+    }
+}
+
+fn default_rpc_reset_per_turn() -> bool {
+    true
+}
+
+/// Configuration for a persistent JSONL RPC CLI Slow Brain (e.g. `pi --mode rpc`),
+/// eliminating per-tick process cold-starts while optionally resetting session context per turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliRpcConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub disable_tools_args: Vec<String>,
+    #[serde(default)]
+    pub extra_env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    pub max_prompt_chars: usize,
+    pub timeout_ms: u64,
+    pub provider_tag: String,
+    #[serde(default = "default_rpc_reset_per_turn")]
+    pub reset_session_per_turn: bool,
+}
+
+struct RpcWorkerHandle {
+    _child: tokio::process::Child,
+    _tree_guard: ProcessTreeGuard,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+    turns_used: u64,
+}
+
+pub struct CliRpcSlowBrain {
+    cfg: CliRpcConfig,
+    worker: tokio::sync::Mutex<Option<RpcWorkerHandle>>,
+}
+
+impl CliRpcSlowBrain {
+    pub fn new(cfg: CliRpcConfig) -> Self {
+        Self {
+            cfg,
+            worker: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn spawn_worker(&self) -> Result<RpcWorkerHandle> {
+        let mut cmd = build_cross_platform_command(&self.cfg.command);
+        cmd.args(&self.cfg.disable_tools_args)
+            .args(&self.cfg.args)
+            .envs(&self.cfg.extra_env)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        if let Some(proxy) = self.cfg.proxy_url.as_deref()
+            && !proxy.trim().is_empty()
+        {
+            let p = proxy.trim();
+            cmd.env("HTTP_PROXY", p)
+                .env("HTTPS_PROXY", p)
+                .env("ALL_PROXY", p)
+                .env("http_proxy", p)
+                .env("https_proxy", p)
+                .env("NODE_USE_ENV_PROXY", "1");
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| HarnessError::Adapter(format!("spawn slow-brain rpc failed: {e}")))?;
+        let tree_guard = ProcessTreeGuard(child.id());
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HarnessError::Adapter("slow-brain rpc missing stdin".into()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HarnessError::Adapter("slow-brain rpc missing stdout".into()))?;
+        Ok(RpcWorkerHandle {
+            _child: child,
+            _tree_guard: tree_guard,
+            stdin,
+            stdout: tokio::io::BufReader::new(stdout),
+            turns_used: 0,
+        })
+    }
+
+    async fn exchange_turn(
+        handle: &mut RpcWorkerHandle,
+        prompt: &str,
+        reset_session: bool,
+        provider_tag: &str,
+    ) -> Result<SlowBrainResponse> {
+        let turn_id = handle.turns_used + 1;
+        if reset_session && handle.turns_used > 0 {
+            let ns_id = format!("ns_{turn_id}");
+            let mut ns_line = serde_json::to_string(&json!({
+                "id": ns_id,
+                "type": "new_session"
+            }))?;
+            ns_line.push('\n');
+            handle
+                .stdin
+                .write_all(ns_line.as_bytes())
+                .await
+                .map_err(|e| HarnessError::Adapter(format!("rpc new_session write failed: {e}")))?;
+            handle
+                .stdin
+                .flush()
+                .await
+                .map_err(|e| HarnessError::Adapter(format!("rpc new_session flush failed: {e}")))?;
+
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let n = handle
+                    .stdout
+                    .read_line(&mut buf)
+                    .await
+                    .map_err(|e| HarnessError::Adapter(format!("rpc new_session read failed: {e}")))?;
+                if n == 0 {
+                    return Err(HarnessError::Adapter(
+                        "slow-brain rpc exited during new_session".into(),
+                    ));
+                }
+                let Ok(v) = serde_json::from_str::<Value>(buf.trim()) else {
+                    continue;
+                };
+                if v.get("type").and_then(Value::as_str) == Some("response")
+                    && v.get("id").and_then(Value::as_str) == Some(ns_id.as_str())
+                {
+                    if v.get("success").and_then(Value::as_bool) == Some(false) {
+                        return Err(HarnessError::Adapter(format!(
+                            "slow-brain rpc new_session rejected: {}",
+                            buf.trim()
+                        )));
+                    }
+                    break;
+                }
+            }
+        }
+
+        let req_id = format!("req_{turn_id}");
+        let mut prompt_line = serde_json::to_string(&json!({
+            "id": req_id,
+            "type": "prompt",
+            "message": prompt
+        }))?;
+        prompt_line.push('\n');
+        handle
+            .stdin
+            .write_all(prompt_line.as_bytes())
+            .await
+            .map_err(|e| HarnessError::Adapter(format!("rpc prompt write failed: {e}")))?;
+        handle
+            .stdin
+            .flush()
+            .await
+            .map_err(|e| HarnessError::Adapter(format!("rpc prompt flush failed: {e}")))?;
+
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            let n = handle
+                .stdout
+                .read_line(&mut buf)
+                .await
+                .map_err(|e| HarnessError::Adapter(format!("rpc prompt read failed: {e}")))?;
+            if n == 0 {
+                return Err(HarnessError::Adapter(
+                    "slow-brain rpc closed stdout before agent_end".into(),
+                ));
+            }
+            let trimmed = buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match v.get("type").and_then(Value::as_str) {
+                Some("response") if v.get("id").and_then(Value::as_str) == Some(req_id.as_str()) => {
+                    if v.get("success").and_then(Value::as_bool) == Some(false) {
+                        return Err(HarnessError::Adapter(format!(
+                            "slow-brain rpc prompt rejected: {trimmed}"
+                        )));
+                    }
+                }
+                Some("agent_end") => {
+                    if v.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    handle.turns_used = turn_id;
+                    return parse_cli_slow_brain_output(trimmed, provider_tag);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SlowBrainProvider for CliRpcSlowBrain {
+    async fn deliberate(&self, req: &SlowBrainRequest) -> Result<SlowBrainResponse> {
+        let prompt = req.render_bounded_prompt(self.cfg.max_prompt_chars);
+        let mut guard = self.worker.lock().await;
+        // Take ownership out of the Mutex for the duration of the turn so timeout, I/O error,
+        // or future drop cancellation immediately drops `RpcWorkerHandle` (killing the hung tree)
+        // and leaves `None` for a clean respawn on the next turn.
+        let mut handle = match guard.take() {
+            Some(h) => h,
+            None => self.spawn_worker()?,
+        };
+
+        let timeout = Duration::from_millis(self.cfg.timeout_ms);
+        let res = tokio::time::timeout(
+            timeout,
+            Self::exchange_turn(
+                &mut handle,
+                &prompt,
+                self.cfg.reset_session_per_turn,
+                &self.cfg.provider_tag,
+            ),
+        )
+        .await;
+
+        match res {
+            Ok(Ok(resp)) => {
+                *guard = Some(handle);
+                Ok(resp)
+            }
+            Ok(Err(e)) => {
+                drop(handle);
+                Err(e)
+            }
+            Err(_) => {
+                drop(handle);
+                Err(HarnessError::Adapter(format!(
+                    "slow-brain rpc timed out after {}ms",
+                    self.cfg.timeout_ms
+                )))
+            }
+        }
     }
 }
 
@@ -1806,5 +2053,68 @@ mod tests {
                 "descendant process leaked after Ctrl+C future cancellation (marker={marker})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cli_rpc_slow_brain_reuses_worker_resets_session_and_parses_agent_end() {
+        let script = r#"
+import sys, json, os
+pid = os.getpid()
+ns_count = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "new_session":
+        ns_count += 1
+        print(json.dumps({"id": msg["id"], "type": "response", "command": "new_session", "success": True, "data": {"cancelled": False}}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"id": msg["id"], "type": "response", "command": "prompt", "success": True}), flush=True)
+        payload = json.dumps({"thought_summary": f"pid={pid},ns={ns_count}", "proposed_actions": [], "memory_writes": []})
+        print(json.dumps({
+            "type": "agent_end",
+            "willRetry": False,
+            "messages": [{"role": "assistant", "content": [{"type": "text", "text": payload}], "usage": {"input": 50, "output": 10, "totalTokens": 60}}]
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled"}), flush=True)
+"#;
+        let script_path = std::env::temp_dir().join(format!(
+            "harness_rpc_mock_{}.py",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&script_path, script).expect("write mock rpc script");
+        let brain = CliRpcSlowBrain::new(CliRpcConfig {
+            command: "python".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            disable_tools_args: vec![],
+            extra_env: HashMap::new(),
+            proxy_url: None,
+            max_prompt_chars: 4096,
+            timeout_ms: 5_000,
+            provider_tag: "rpc_mock".into(),
+            reset_session_per_turn: true,
+        });
+        let req = SlowBrainRequest {
+            player_id: "p1".into(),
+            game_id: None,
+            trigger_reason: "rpc_test".into(),
+            trusted_context: json!({}),
+            untrusted_inputs: vec![],
+            memory_excerpts: vec![],
+            available_actions: vec![],
+            player_foundation: None,
+        };
+        let r1 = brain.deliberate(&req).await.expect("turn 1");
+        let r2 = brain.deliberate(&req).await.expect("turn 2");
+        assert!(r1.thought_summary.ends_with(",ns=0"), "got {}", r1.thought_summary);
+        assert!(r2.thought_summary.ends_with(",ns=1"), "got {}", r2.thought_summary);
+        assert_eq!(
+            r1.thought_summary.split(',').next(),
+            r2.thought_summary.split(',').next(),
+            "expected persistent worker PID reuse across turns"
+        );
+        assert_eq!(r2.usage.as_ref().map(|u| u.total_tokens), Some(60));
     }
 }

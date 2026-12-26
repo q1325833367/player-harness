@@ -11,7 +11,8 @@ use harness_core::ogap::{
     MockOgapPlugin, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
-    ChannelsConfig, CliSubprocessConfig, CliSubprocessSlowBrain, DecisionBrainProvider,
+    ChannelsConfig, CliRpcConfig, CliRpcSlowBrain, CliSubprocessConfig, CliSubprocessSlowBrain,
+    DecisionBrainProvider,
     DisabledDecisionBrain, FallbackSlowBrain, HttpDecisionsConfig, HttpDecisionsProvider,
     InMemoryTelemetrySink, JsonlTelemetrySink, MockSlowBrain, MultiChannelRouter,
     OpenAiCompatConfig, OpenAiCompatSlowBrain, PlayerMemoryStore, PlayerRuntime,
@@ -24,6 +25,7 @@ use tracing_subscriber::EnvFilter;
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SlowBrainSpec {
     CliSubprocess(CliSubprocessConfig),
+    CliRpc(CliRpcConfig),
     OpenaiCompat(OpenAiCompatConfig),
     Mock {
         #[serde(default)]
@@ -79,6 +81,12 @@ fn build_slow(spec: SlowBrainSpec, default_proxy: Option<&str>) -> Arc<dyn SlowB
                 cfg.proxy_url = default_proxy.map(str::to_string);
             }
             Arc::new(CliSubprocessSlowBrain::new(cfg))
+        }
+        SlowBrainSpec::CliRpc(mut cfg) => {
+            if cfg.proxy_url.is_none() {
+                cfg.proxy_url = default_proxy.map(str::to_string);
+            }
+            Arc::new(CliRpcSlowBrain::new(cfg))
         }
         SlowBrainSpec::OpenaiCompat(mut cfg) => {
             if cfg.proxy_url.is_none() {

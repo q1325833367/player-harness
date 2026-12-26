@@ -11,7 +11,8 @@ pub mod telemetry;
 
 pub use adapter::{GameAdapter, PlayerSession};
 pub use brain::{
-    CandidateKind, CliSubprocessConfig, CliSubprocessSlowBrain, DEFAULT_PLAYER_FOUNDATION,
+    CandidateKind, CliRpcConfig, CliRpcSlowBrain, CliSubprocessConfig, CliSubprocessSlowBrain,
+    DEFAULT_PLAYER_FOUNDATION,
     DecisionAnswer, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
     DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
     HttpDecisionsProvider, HttpJsonTransport, KeepAliveHttpTransport, MockSlowBrain,

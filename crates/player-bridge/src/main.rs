@@ -19,8 +19,8 @@ use harness_core::ogap::{
     PlayerAuthKind, RiskTier, WsOgapPluginClient,
 };
 use harness_core::{
-    CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliSubprocessConfig,
-    CliSubprocessSlowBrain, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
+    CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig, CliRpcSlowBrain,
+    CliSubprocessConfig, CliSubprocessSlowBrain, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
     DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
     HttpDecisionsProvider, InMemoryTelemetrySink, JsonlTelemetrySink, MemoryLayer, MemoryScope,
     MockSlowBrain, MultiChannelRouter, OpenAiCompatConfig, OpenAiCompatSlowBrain,
@@ -42,6 +42,7 @@ use uuid::Uuid;
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SlowBrainSpec {
     CliSubprocess(CliSubprocessConfig),
+    CliRpc(CliRpcConfig),
     OpenaiCompat(OpenAiCompatConfig),
     Mock {
         #[serde(default)]
@@ -224,6 +225,12 @@ fn build_slow_brain(
                 cfg.proxy_url = default_proxy.map(str::to_string);
             }
             Arc::new(CliSubprocessSlowBrain::new(cfg))
+        }
+        SlowBrainSpec::CliRpc(mut cfg) => {
+            if cfg.proxy_url.is_none() {
+                cfg.proxy_url = default_proxy.map(str::to_string);
+            }
+            Arc::new(CliRpcSlowBrain::new(cfg))
         }
         SlowBrainSpec::OpenaiCompat(mut cfg) => {
             if cfg.proxy_url.is_none() {
