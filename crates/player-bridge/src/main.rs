@@ -551,7 +551,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "usage": resp.usage,
                         }),
                     );
-                    if resp.active_stance.is_some() {
+                    if !prompt_tainted && resp.active_stance.is_some() {
                         current
                             .session
                             .set_active_stance(resp.active_stance.clone())
@@ -577,7 +577,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 act.action_name.clone(),
                                 act.args,
                                 None,
-                                has_untrusted_input,
+                                prompt_tainted,
                             )
                             .await
                         {
