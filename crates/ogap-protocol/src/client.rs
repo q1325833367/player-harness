@@ -40,8 +40,16 @@ impl WsOgapPluginClient {
         let notifs_reader = notifs_tx.clone();
 
         tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_interval.tick().await; // consume immediate first tick
             loop {
                 tokio::select! {
+                    _ = ping_interval.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
                     Some(txt) = out_rx.recv() => {
                         if sink.send(Message::Text(txt.into())).await.is_err() {
                             break;
@@ -64,12 +72,20 @@ impl WsOgapPluginClient {
                                     _ => {}
                                 }
                             }
-                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Ok(Message::Ping(payload))) => {
+                                if sink.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                             _ => {}
                         }
                     }
                 }
             }
+            // Fail all in-flight RPC callers immediately instead of letting them hang until timeout.
+            pending_reader.lock().await.clear();
         });
 
         Ok(Arc::new(Self {

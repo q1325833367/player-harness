@@ -171,6 +171,13 @@ pub struct Playbook {
     pub updated_at: DateTime<Utc>,
 }
 
+fn normalize_memory_content(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// Cross-game player memory, friend graph, commitments, and game-scoped Playbooks.
 pub struct PlayerMemoryStore {
     conn: Connection,
@@ -226,6 +233,18 @@ impl PlayerMemoryStore {
             );
 
             CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, content, entities)
+                VALUES (new.id, new.content, new.entities);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content, entities)
+                VALUES ('delete', old.id, old.content, old.entities);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, entities ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content, entities)
+                VALUES ('delete', old.id, old.content, old.entities);
                 INSERT INTO memories_fts(rowid, content, entities)
                 VALUES (new.id, new.content, new.entities);
             END;
@@ -299,6 +318,72 @@ impl PlayerMemoryStore {
     ) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         let scope_db = scope.as_db();
+        let layer_s = layer.as_str();
+        let clamped_imp = importance.clamp(0.0, 1.0);
+        let norm_new = normalize_memory_content(content);
+
+        // Normalize-dedup within `(scope, game_id, layer)`: update existing row in place while
+        // strictly preserving `ExternalUntrusted` taint (taint can never downgrade).
+        if !norm_new.is_empty() {
+            let mut stmt = self.conn.prepare(
+                r#"
+                SELECT id, provenance, entities, content, importance
+                FROM memories
+                WHERE scope = ?1 AND game_id = ?2 AND layer = ?3
+                ORDER BY id DESC
+                LIMIT 200
+                "#,
+            )?;
+            let existing: Option<(i64, String, String, f64)> = stmt
+                .query_map(params![scope_db, game_id, layer_s], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, f64>(4)?,
+                    ))
+                })?
+                .filter_map(std::result::Result::ok)
+                .find(|(_, _, _, existing_content, _)| {
+                    normalize_memory_content(existing_content) == norm_new
+                })
+                .map(|(id, prov, ents, _, imp)| (id, prov, ents, imp));
+            drop(stmt);
+
+            if let Some((existing_id, old_prov_s, old_ents, old_imp)) = existing {
+                let old_prov = Provenance::from_db(&old_prov_s);
+                let strictest_prov = if old_prov == Provenance::ExternalUntrusted
+                    || provenance == Provenance::ExternalUntrusted
+                {
+                    Provenance::ExternalUntrusted
+                } else {
+                    provenance
+                };
+                let merged_ents = if entities.len() > old_ents.len() {
+                    entities
+                } else {
+                    old_ents.as_str()
+                };
+                let merged_imp = old_imp.max(clamped_imp);
+                self.conn.execute(
+                    r#"
+                    UPDATE memories
+                    SET provenance = ?1, entities = ?2, importance = ?3, created_at = ?4
+                    WHERE id = ?5
+                    "#,
+                    params![
+                        strictest_prov.as_str(),
+                        merged_ents,
+                        merged_imp,
+                        now,
+                        existing_id
+                    ],
+                )?;
+                return Ok(existing_id);
+            }
+        }
+
         self.conn.execute(
             r#"
             INSERT INTO memories (scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at)
@@ -307,11 +392,11 @@ impl PlayerMemoryStore {
             params![
                 scope_db,
                 game_id,
-                layer.as_str(),
+                layer_s,
                 provenance.as_str(),
                 entities,
                 content,
-                importance.clamp(0.0, 1.0),
+                clamped_imp,
                 now
             ],
         )?;
@@ -372,10 +457,21 @@ impl PlayerMemoryStore {
             .unwrap_or_else(|| "global".to_string());
 
         let mut out = Vec::new();
-        // FTS5 trigram supports CJK substring matching cleanly for >= 3 chars;
-        // shorter 1-2 char terms (e.g. "酒馆") fall back to LIKE.
-        if trimmed.chars().count() >= 3 {
-            let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+        let tokens: Vec<&str> = trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .take(6)
+            .collect();
+        let long_tokens: Vec<String> = tokens
+            .iter()
+            .filter(|t| t.chars().count() >= 3)
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect();
+
+        // FTS5 trigram supports CJK/ASCII substring matching cleanly for >= 3 chars (joined with OR
+        // for multi-term non-chat context hints); shorter 1-2 char terms fall back to LIKE.
+        if !long_tokens.is_empty() {
+            let fts_query = long_tokens.join(" OR ");
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT m.id, m.scope, m.game_id, m.layer, m.provenance, m.entities, m.content, m.importance, m.consolidated, m.created_at
@@ -388,14 +484,14 @@ impl PlayerMemoryStore {
                 "#,
             )?;
             let rows = stmt.query_map(
-                params![escaped, game_scope, limit as i64],
+                params![fts_query, game_scope, limit as i64],
                 Self::map_memory_row,
             )?;
             for row in rows {
                 out.push(row?);
             }
         } else {
-            let pat = format!("%{}%", trimmed);
+            let mut seen = std::collections::HashSet::new();
             let mut stmt = self.conn.prepare(
                 r#"
                 SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
@@ -406,12 +502,24 @@ impl PlayerMemoryStore {
                 LIMIT ?3
                 "#,
             )?;
-            let rows = stmt.query_map(
-                params![pat, game_scope, limit as i64],
-                Self::map_memory_row,
-            )?;
-            for row in rows {
-                out.push(row?);
+            for tok in &tokens {
+                let pat = format!("%{tok}%");
+                let rows = stmt.query_map(
+                    params![pat, game_scope, limit as i64],
+                    Self::map_memory_row,
+                )?;
+                for row in rows {
+                    let entry = row?;
+                    if seen.insert(entry.id) {
+                        out.push(entry);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                if out.len() >= limit {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -556,20 +664,40 @@ impl PlayerMemoryStore {
         Ok(out)
     }
 
-    /// Unified deliberation recall: pins scoped `Semantic` knowledge + recent `Reflection`
-    /// lessons alongside FTS matches (when `query` is non-empty) or recent scoped memories,
-    /// deduplicated by memory ID.
-    pub fn recall_for_deliberation(
+    /// Layered deliberation recall with independent per-layer quotas so pinned `Semantic`
+    /// knowledge chunks can NEVER starve `Reflection` lessons or recent episodic context.
+    pub fn recall_for_deliberation_layered(
         &self,
         query: &str,
         active_game_id: Option<&str>,
         semantic_limit: usize,
+        reflection_limit: usize,
         recent_limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
         let mut out = self.list_semantic_memories_scoped(active_game_id, semantic_limit)?;
+        if semantic_limit > 0 && out.len() >= semantic_limit {
+            let game_scope = active_game_id
+                .map(|g| format!("game:{g}"))
+                .unwrap_or_else(|| "global".to_string());
+            let total_sem: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memories WHERE layer = 'semantic' AND (scope = 'global' OR scope = ?1)",
+                    params![game_scope],
+                    |r| r.get(0),
+                )
+                .unwrap_or(out.len() as i64);
+            if total_sem as usize > semantic_limit {
+                tracing::warn!(
+                    total_semantic = total_sem,
+                    semantic_limit,
+                    active_game_id = ?active_game_id,
+                    "semantic memory truncated to semantic_limit"
+                );
+            }
+        }
         let mut seen: std::collections::HashSet<i64> = out.iter().map(|m| m.id).collect();
 
-        let reflection_limit = recent_limit.clamp(1, 3);
         for m in self.list_reflection_memories_scoped(active_game_id, reflection_limit)? {
             if seen.insert(m.id) {
                 out.push(m);
@@ -590,6 +718,31 @@ impl PlayerMemoryStore {
             }
         }
         Ok(out)
+    }
+
+    /// Unified deliberation recall (backward-compatible wrapper over [`Self::recall_for_deliberation_layered`]).
+    pub fn recall_for_deliberation(
+        &self,
+        query: &str,
+        active_game_id: Option<&str>,
+        semantic_limit: usize,
+        recent_limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let reflection_limit = recent_limit.clamp(1, 4);
+        self.recall_for_deliberation_layered(
+            query,
+            active_game_id,
+            semantic_limit,
+            reflection_limit,
+            recent_limit,
+        )
+    }
+
+    pub fn delete_memory_by_id(&self, id: i64) -> Result<usize> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(changed)
     }
 
     // ---------------- Layer 1: Contacts & Commitments ----------------
@@ -1246,5 +1399,85 @@ mod tests {
         store.mark_memories_consolidated(&ep_ids[..20]).unwrap();
         let remaining = store.list_unconsolidated_episodic(50).unwrap();
         assert_eq!(remaining.len(), 10);
+    }
+
+    #[test]
+    fn wave1_layered_recall_never_starves_reflection_dedup_and_fts_delete_update_triggers() {
+        let store = PlayerMemoryStore::open_in_memory().unwrap();
+        // Seed 20 distinct Semantic knowledge chunks (simulating synced guides)
+        for i in 0..20 {
+            store
+                .save_memory_scoped(
+                    MemoryScope::Game("game_z".into()),
+                    "game_z",
+                    MemoryLayer::Semantic,
+                    Provenance::SelfObservation,
+                    "guide",
+                    &format!("[Knowledge:guide #{i}] core rule detail {i}"),
+                    0.95,
+                )
+                .unwrap();
+        }
+        // Add 2 Reflection lessons -> MUST ALWAYS be recalled despite 20 Semantic chunks!
+        let refl_id = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_z".into()),
+                "game_z",
+                MemoryLayer::Reflection,
+                Provenance::SelfReflection,
+                "post_match",
+                "[Reflection] Prioritize economy conversion during late phase transitions",
+                0.85,
+            )
+            .unwrap();
+
+        let recalled = store
+            .recall_for_deliberation_layered("late phase", Some("game_z"), 32, 4, 4)
+            .unwrap();
+        assert!(
+            recalled.iter().any(|m| m.id == refl_id && m.layer == MemoryLayer::Reflection),
+            "Reflection lesson must never be starved by Semantic knowledge chunks"
+        );
+
+        // Normalize-dedup preserves strictest provenance (ExternalUntrusted dominates!)
+        let id1 = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_z".into()),
+                "game_z",
+                MemoryLayer::Episodic,
+                Provenance::ExternalUntrusted,
+                "chat",
+                "  Always  scout   before  rolling  ",
+                0.5,
+            )
+            .unwrap();
+        let id2 = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_z".into()),
+                "game_z",
+                MemoryLayer::Episodic,
+                Provenance::SelfObservation,
+                "chat,extra",
+                "always scout before rolling",
+                0.8,
+            )
+            .unwrap();
+        assert_eq!(id1, id2, "normalized duplicate content must reuse existing row");
+        let hits = store
+            .recall_memories_scoped("scout rolling", Some("game_z"), 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].provenance,
+            Provenance::ExternalUntrusted,
+            "dedup must preserve strictest ExternalUntrusted taint"
+        );
+
+        // FTS5 AFTER DELETE trigger cleans up index without corrupting FTS queries
+        store.delete_memory_by_id(id1).unwrap();
+        let after_del = store
+            .recall_memories_scoped("scout", Some("game_z"), 5)
+            .unwrap();
+        assert!(after_del.is_empty(), "deleted memory must be removed from memories_fts");
     }
 }

@@ -38,7 +38,7 @@ pub use ogap_protocol as ogap;
 pub use parity::{ParityGate, ParityPolicy};
 pub use runtime::{
     ExternalContactChannel, InMemoryContactChannel, OutboundContactMessage, PlayerRuntime,
-    WebhookChannelConfig, WebhookContactChannel, redact_secrets,
+    ReflectionContext, WebhookChannelConfig, WebhookContactChannel, redact_secrets,
 };
 pub use session::{
     CartridgeCatalog, CartridgeEntry, ControlLeaseState, DecisionHandlingOutcome,

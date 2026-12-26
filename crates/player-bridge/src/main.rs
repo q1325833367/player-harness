@@ -5,15 +5,18 @@
 //! to any OGAP v0.2 WebSocket plugin, and drives the observe -> deliberate -> act -> Playbook
 //! causal feedback loop.
 
+mod loop_helpers;
+
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use harness_core::ogap::{
-    DecisionFrame, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin,
-    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, RiskTier, WsOgapPluginClient,
+    ActionResultNotification, DecisionFrame, ERR_SESSION_EXPIRED, METHOD_ACTION_RESULT,
+    METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin, ObserveParams, OgapPlugin, PlayerAuth,
+    PlayerAuthKind, RiskTier, WsOgapPluginClient,
 };
 use harness_core::{
     CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliSubprocessConfig,
@@ -24,6 +27,10 @@ use harness_core::{
     PlayerMemoryStore, PlayerRuntime, Provenance, RiskGovernorConfig, SessionControlCommand,
     SessionRuntime, SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TelemetryKind,
     TelemetrySink, TokenUsage, UntrustedSnippet,
+};
+use loop_helpers::{
+    BridgeSignals, SessionKpiAccumulator, build_deliberation_query_hint,
+    canonicalize_meta_for_stall_guard, compute_settle_budget_ms, is_retryable_act_error,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -68,6 +75,12 @@ struct StallGuardConfig {
     /// Upper bound for adaptive backoff sleep between ticks when stalled/idle.
     #[serde(default = "default_max_backoff_ms")]
     max_backoff_ms: u64,
+    /// Volatile keys stripped recursively before computing `StallGuard` state signatures.
+    #[serde(default = "default_ignore_volatile_keys")]
+    ignore_volatile_keys: Vec<String>,
+    /// Terminal scene identifiers that trigger post-session stance clearing & single reflection.
+    #[serde(default = "default_terminal_scenes")]
+    terminal_scenes: Vec<String>,
 }
 
 impl Default for StallGuardConfig {
@@ -75,6 +88,8 @@ impl Default for StallGuardConfig {
         Self {
             repeat_threshold: default_repeat_threshold(),
             max_backoff_ms: default_max_backoff_ms(),
+            ignore_volatile_keys: default_ignore_volatile_keys(),
+            terminal_scenes: default_terminal_scenes(),
         }
     }
 }
@@ -85,6 +100,25 @@ fn default_repeat_threshold() -> u32 {
 
 fn default_max_backoff_ms() -> u64 {
     60_000
+}
+
+fn default_ignore_volatile_keys() -> Vec<String> {
+    vec![
+        "countdown_sec".into(),
+        "timestamp".into(),
+        "frame_seq".into(),
+        "captured_at".into(),
+        "latency_ms".into(),
+        "elapsed_ms".into(),
+    ]
+}
+
+fn default_terminal_scenes() -> Vec<String> {
+    vec![
+        "post_match".into(),
+        "game_over".into(),
+        "match_ended".into(),
+    ]
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,6 +359,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let catalog = CartridgeCatalog::new(cartridge_entries);
     let signals = BridgeSignals::new();
 
+    let mut mounted_entry: Option<CartridgeEntry> = None;
     let mut mounted: Option<MountedCartridge> = if start_offline {
         tracing::info!(
             player_id = %cfg.player_id,
@@ -340,26 +375,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .or_else(|| catalog.entries.iter().find(|e| e.enabled))
             .cloned();
         match initial_entry {
-            Some(entry) => Some(
-                mount_cartridge_entry(
+            Some(entry) => {
+                let m = mount_cartridge_entry(
                     &entry,
                     player.clone(),
                     decision_brain.clone(),
                     auth_template.clone(),
                     cfg.risk_governor.clone(),
                     signals.clone(),
+                    None,
+                    None,
                 )
-                .await?,
-            ),
+                .await?;
+                mounted_entry = Some(entry);
+                Some(m)
+            }
             None => None,
         }
     };
 
     // Main slow-brain autonomous deliberation, cartridge lifecycle & offline commitment loop
     let mut session_slow_usage = TokenUsage::default();
+    let mut session_kpi = SessionKpiAccumulator::default();
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
+    let mut observe_err_streak: u32 = 0;
+    let mut reflected_in_terminal_scene = false;
     let consolidating = Arc::new(AtomicBool::new(false));
     loop {
         if let Some(limit) = max_ticks
@@ -368,23 +410,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         tick += 1;
+        session_kpi.ticks += 1;
 
         let _ = player.poll_due_commitments(Utc::now()).await;
 
+        // Snapshot event generation BEFORE `observe()` so events arriving mid-deliberation or
+        // during settle are NEVER swallowed by an `idle_ms` sleep.
+        let tick_obs_event_gen = signals.event_gen.load(Ordering::Acquire);
         let mut action_sig = String::new();
         let mut did_productive_action = false;
-        let mut in_post_match_scene = false;
+        let mut in_terminal_scene = false;
         let mut pending_control: Option<SessionControlCommand> = None;
+        let mut needs_reconnect = false;
 
         if let Some(ref current) = mounted {
-            let obs = current
+            let obs = match current
                 .plugin
                 .observe(ObserveParams {
                     session_id: current.session.session_id.clone(),
                     channel: None,
                 })
                 .await
-                .map_err(|e| format!("observe failed: {} ({})", e.message, e.code))?;
+            {
+                Ok(o) => {
+                    observe_err_streak = 0;
+                    o
+                }
+                Err(e) => {
+                    observe_err_streak = observe_err_streak.saturating_add(1);
+                    session_kpi.observe_errors += 1;
+                    tracing::warn!(
+                        tick,
+                        code = e.code,
+                        streak = observe_err_streak,
+                        error = %e.message,
+                        "observe failed transiently; backing off instead of terminating"
+                    );
+                    if e.code == ERR_SESSION_EXPIRED || observe_err_streak >= 3 {
+                        needs_reconnect = true;
+                    }
+                    let backoff_ms = 500u64
+                        .saturating_mul(1u64 << observe_err_streak.saturating_sub(1).min(4))
+                        .min(5_000);
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if needs_reconnect
+                        && let Some(ref entry) = mounted_entry
+                    {
+                        let prev_sid = current.session.session_id.clone();
+                        let last_seq = signals.last_event_seq.load(Ordering::Acquire);
+                        let resume_seq = (last_seq > 0).then_some(last_seq);
+                        if let Some(old) = mounted.take() {
+                            old.notif_task.abort();
+                        }
+                        match mount_cartridge_entry(
+                            entry,
+                            player.clone(),
+                            decision_brain.clone(),
+                            auth_template.clone(),
+                            cfg.risk_governor.clone(),
+                            signals.clone(),
+                            Some(prev_sid),
+                            resume_seq,
+                        )
+                        .await
+                        {
+                            Ok(reconnected) => {
+                                session_kpi.reconnects += 1;
+                                observe_err_streak = 0;
+                                tracing::info!(
+                                    session_id = %reconnected.session.session_id,
+                                    "reconnected to OGAP plugin with session resume"
+                                );
+                                mounted = Some(reconnected);
+                            }
+                            Err(re) => {
+                                tracing::warn!(error = %re, "plugin auto-reconnect attempt failed; will retry");
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
 
             let trusted_meta_bytes = serde_json::to_string(&obs.trusted_meta)
                 .map(|s| s.len())
@@ -402,20 +508,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }),
             );
 
+            let active_scene_opt = obs
+                .trusted_meta
+                .get("active_scene")
+                .and_then(Value::as_str);
+            in_terminal_scene = active_scene_opt
+                .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
+            if in_terminal_scene {
+                current.session.set_active_stance(None).await;
+            } else {
+                reflected_in_terminal_scene = false;
+            }
+
+            let current_stance = current.session.active_stance().await;
             let (memories, active_playbooks) = {
                 let mem = player.memory.lock().expect("memory lock");
-                let query_hint = obs
-                    .untrusted_fields
-                    .get("recent_chat")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.last())
-                    .and_then(|v| v.get("text").or_else(|| v.get("sender")).and_then(Value::as_str))
-                    .unwrap_or("");
+                let query_hint = build_deliberation_query_hint(&obs, current_stance.as_deref());
                 let mems = mem
-                    .recall_for_deliberation(
-                        query_hint,
+                    .recall_for_deliberation_layered(
+                        &query_hint,
                         Some(&current.session.manifest.game_id),
-                        10,
+                        32,
+                        4,
                         4,
                     )
                     .unwrap_or_default();
@@ -424,7 +538,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_default();
                 (mems, pbs)
             };
-            let current_stance = current.session.active_stance().await;
 
             let action_schemas: Map<String, Value> = current
                 .session
@@ -486,12 +599,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            in_post_match_scene = obs
-                .trusted_meta
-                .get("active_scene")
-                .and_then(Value::as_str)
-                == Some("post_match");
-
             let has_untrusted_input = !obs.untrusted_fields.is_empty();
             let prompt_tainted = has_untrusted_input
                 || memories
@@ -518,13 +625,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let delib_started = Instant::now();
-            let mut accepted_in_tick: u64 = 0;
-            let mut pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
+            let mut accepted_handles: Vec<(String, String)> = Vec::new();
+            let mut pre_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
             match slow_brain.deliberate(&req).await {
                 Ok(resp) => {
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
                     if let Some(ref u) = resp.usage {
                         session_slow_usage.add_assign(u);
+                        session_kpi.slow_tokens_total = session_slow_usage.total_tokens;
                     }
                     tracing::info!(
                         tick,
@@ -551,11 +659,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "usage": resp.usage,
                         }),
                     );
-                    if !prompt_tainted && resp.active_stance.is_some() {
-                        current
-                            .session
-                            .set_active_stance(resp.active_stance.clone())
-                            .await;
+                    if !prompt_tainted && !in_terminal_scene {
+                        if resp.clear_active_stance {
+                            current.session.set_active_stance(None).await;
+                        } else if resp.active_stance.is_some() {
+                            current
+                                .session
+                                .set_active_stance(resp.active_stance.clone())
+                                .await;
+                        }
                     }
                     persist_brain_outputs(
                         &player,
@@ -564,28 +676,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &resp,
                         prompt_tainted,
                     );
-                    // Snapshot action_result generation right before dispatching this tick's actions
-                    pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
+                    pre_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
                     for act in resp.proposed_actions {
                         action_sig.push_str(&act.action_name);
                         action_sig.push(';');
                         let trace_id = format!("pb_{}", Uuid::new_v4().simple());
-                        match current
+                        let mut attempt_res = current
                             .session
                             .execute_slow_action_with_context(
-                                trace_id,
+                                trace_id.clone(),
                                 act.action_name.clone(),
-                                act.args,
+                                act.args.clone(),
                                 None,
                                 prompt_tainted,
                             )
-                            .await
+                            .await;
+                        // Retry transient queue/rate rejections (-32005 / -32004) ONCE with the same trace_id
+                        if let Err(ref e) = attempt_res
+                            && is_retryable_act_error(&e.to_string())
                         {
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            attempt_res = current
+                                .session
+                                .execute_slow_action_with_context(
+                                    trace_id,
+                                    act.action_name.clone(),
+                                    act.args,
+                                    None,
+                                    prompt_tainted,
+                                )
+                                .await;
+                        }
+                        match attempt_res {
                             Ok(res) => {
-                                accepted_in_tick += 1;
-                                if act.action_name != "wait" {
-                                    did_productive_action = true;
-                                }
+                                session_kpi.actions_accepted += 1;
+                                accepted_handles
+                                    .push((res.action_handle.clone(), act.action_name.clone()));
                                 tracing::info!(
                                     action = %act.action_name,
                                     handle = %res.action_handle,
@@ -603,6 +729,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pending_control = resp.session_control;
                 }
                 Err(e) => {
+                    session_kpi.deliberation_failures += 1;
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
                     tracing::warn!(tick, latency_ms = delib_ms, error = %e, "slow-brain deliberation failed");
                     player.telemetry.emit(
@@ -619,13 +746,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Wait briefly for in-flight accepted actions to finish executing before observing the next tick,
-            // preventing stale pre-action snapshots and duplicate bursts.
-            if accepted_in_tick > 0 {
-                let target_gen = pre_act_res_gen + accepted_in_tick;
+            // Dynamic settle wait: track exact accepted handles up to summed manifest duration
+            // (clamped [400ms, 15000ms]), breaking early if a High-urgency event arrives.
+            if !accepted_handles.is_empty() {
+                let budget_ms =
+                    compute_settle_budget_ms(&current.session.manifest, &accepted_handles);
                 let settle_deadline =
-                    tokio::time::Instant::now() + Duration::from_millis(cfg.tick_interval_ms.clamp(400, 3000));
-                while signals.action_result_gen.load(Ordering::Acquire) < target_gen {
+                    tokio::time::Instant::now() + Duration::from_millis(budget_ms);
+                while !signals.all_handles_settled(&accepted_handles) {
+                    if signals.high_urgency_event_gen.load(Ordering::Acquire) != pre_high_event_gen
+                    {
+                        tracing::info!("breaking action settle early on High-urgency OGAP event");
+                        break;
+                    }
                     let now = tokio::time::Instant::now();
                     if now >= settle_deadline {
                         break;
@@ -633,17 +766,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let notified = signals.action_result_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if signals.action_result_gen.load(Ordering::Acquire) >= target_gen {
+                    if signals.all_handles_settled(&accepted_handles)
+                        || signals.high_urgency_event_gen.load(Ordering::Acquire)
+                            != pre_high_event_gen
+                    {
                         break;
                     }
                     let _ = tokio::time::timeout(settle_deadline - now, notified).await;
                 }
+                signals.tally_outcomes(&accepted_handles, &mut session_kpi);
+                // Productivity signal is true ONLY when >=1 non-wait action actually completed!
+                did_productive_action = signals.has_completed_non_wait(&accepted_handles);
             }
 
+            let stable_meta =
+                canonicalize_meta_for_stall_guard(&obs.trusted_meta, &cfg.stall_guard.ignore_volatile_keys);
             let cur_sig = format!(
                 "{}|{}|{}",
                 obs.channel,
-                serde_json::to_string(&obs.trusted_meta).unwrap_or_default(),
+                serde_json::to_string(&stable_meta).unwrap_or_default(),
                 action_sig
             );
             if cur_sig == last_loop_sig {
@@ -728,8 +869,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(m) = mounted.take() {
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
+                        mounted_entry = None;
                         last_loop_sig.clear();
                         repeat_count = 0;
+                        reflected_in_terminal_scene = false;
                         tracing::info!(game_id = %m.session.manifest.game_id, %reason, "player unmounted cartridge (logged out)");
                     }
                 }
@@ -755,6 +898,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     auth_template.clone(),
                                     cfg.risk_governor.clone(),
                                     signals.clone(),
+                                    None,
+                                    None,
                                 )
                                 .await
                                 {
@@ -765,8 +910,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             "player mounted whitelisted cartridge"
                                         );
                                         mounted = Some(next);
+                                        mounted_entry = Some(entry);
                                         last_loop_sig.clear();
                                         repeat_count = 0;
+                                        reflected_in_terminal_scene = false;
+                                        session_kpi.reset_for_next_session();
                                     }
                                     Err(e) => {
                                         tracing::warn!(%game_id, error = %e, "failed to mount cartridge");
@@ -785,17 +933,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // Run Slow-Brain reflective sleep consolidation non-blockingly when out-of-game or
-        // on `post_match` (never stall active in-match gameplay ticks for 7-22s!).
-        if (mounted.is_none() || in_post_match_scene)
+        // Run Slow-Brain reflective sleep consolidation non-blockingly ONCE per terminal scene
+        // (deduplicated via `reflected_in_terminal_scene`) or when out-of-game.
+        let should_reflect = mounted.is_none() || (in_terminal_scene && !reflected_in_terminal_scene);
+        if should_reflect
             && consolidating
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            if in_terminal_scene {
+                reflected_in_terminal_scene = true;
+            }
+            let refl_ctx = mounted
+                .as_ref()
+                .map(|m| session_kpi.build_reflection_context(&m.session.manifest));
             let p_clone = player.clone();
             let flag = consolidating.clone();
             tokio::spawn(async move {
-                if let Err(e) = p_clone.run_reflective_consolidation(20).await {
+                if let Err(e) = p_clone
+                    .run_reflective_consolidation_with_context(20, refl_ctx.as_ref())
+                    .await
+                {
                     tracing::warn!(error = %e, "background reflective sleep consolidation failed");
                 }
                 flag.store(false, Ordering::Release);
@@ -804,6 +962,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if max_ticks.is_some_and(|limit| tick >= limit) {
             break;
+        }
+
+        // Fix event swallowing: if ANY OGAP event arrived during observe/deliberate/settle,
+        // skip the idle/backoff sleep (keeping a 100ms anti-spin floor) and re-observe immediately!
+        if mounted.is_some() && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
+            repeat_count = 0;
+            tracing::info!("event arrived during deliberation/settle; skipping idle sleep");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
 
         let active_ms = cfg
@@ -834,9 +1001,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "backoff/standby sleep active; will wake immediately on incoming game event"
             );
         }
-        // Snapshot event generation AFTER tick actions settle so stale permits stored during
-        // slow-brain deliberation cannot cause an immediate premature wakeup.
-        let sleep_start_event_gen = signals.event_gen.load(Ordering::Acquire);
         let sleep_deadline = tokio::time::Instant::now() + Duration::from_millis(sleep_ms);
         loop {
             let now = tokio::time::Instant::now();
@@ -846,7 +1010,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let notified = signals.event_wakeup.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if signals.event_gen.load(Ordering::Acquire) != sleep_start_event_gen {
+            if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
                 repeat_count = 0;
                 tracing::info!("woke immediately on incoming OGAP event");
                 break;
@@ -854,7 +1018,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _ = tokio::time::sleep(sleep_deadline - now) => { break; }
                 _ = notified => {
-                    if signals.event_gen.load(Ordering::Acquire) != sleep_start_event_gen {
+                    if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
                         repeat_count = 0;
                         tracing::info!("woke immediately on incoming OGAP event");
                         break;
@@ -865,30 +1029,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(m) = mounted {
-        let _ = player.run_reflective_consolidation(20).await;
+        let refl_ctx = session_kpi.build_reflection_context(&m.session.manifest);
+        let _ = player
+            .run_reflective_consolidation_with_context(20, Some(&refl_ctx))
+            .await;
         let _ = m.session.graceful_disconnect("process_exit").await;
         m.notif_task.abort();
     }
     Ok(())
-}
-
-#[derive(Clone)]
-struct BridgeSignals {
-    event_wakeup: Arc<tokio::sync::Notify>,
-    event_gen: Arc<AtomicU64>,
-    action_result_notify: Arc<tokio::sync::Notify>,
-    action_result_gen: Arc<AtomicU64>,
-}
-
-impl BridgeSignals {
-    fn new() -> Self {
-        Self {
-            event_wakeup: Arc::new(tokio::sync::Notify::new()),
-            event_gen: Arc::new(AtomicU64::new(0)),
-            action_result_notify: Arc::new(tokio::sync::Notify::new()),
-            action_result_gen: Arc::new(AtomicU64::new(0)),
-        }
-    }
 }
 
 struct MountedCartridge {
@@ -897,6 +1045,7 @@ struct MountedCartridge {
     notif_task: tokio::task::JoinHandle<()>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mount_cartridge_entry(
     entry: &CartridgeEntry,
     player: Arc<PlayerRuntime>,
@@ -904,6 +1053,8 @@ async fn mount_cartridge_entry(
     auth: PlayerAuth,
     risk_cfg: RiskGovernorConfig,
     signals: BridgeSignals,
+    resume_session_id: Option<String>,
+    last_acked_seq: Option<u64>,
 ) -> Result<MountedCartridge, Box<dyn std::error::Error>> {
     let plugin: Arc<dyn OgapPlugin> = if entry.plugin_ws.eq_ignore_ascii_case("mock") {
         tracing::info!(game_id = %entry.game_id, "mounting built-in MockOgapPlugin cartridge");
@@ -915,7 +1066,16 @@ async fn mount_cartridge_entry(
             .map_err(|e| format!("ws plugin connect failed: {} ({})", e.message, e.code))?
     };
 
-    let session = SessionRuntime::connect(player, plugin.clone(), decision_brain, auth, risk_cfg).await?;
+    let session = SessionRuntime::connect_with_resume(
+        player,
+        plugin.clone(),
+        decision_brain,
+        auth,
+        risk_cfg,
+        resume_session_id,
+        last_acked_seq,
+    )
+    .await?;
     tracing::info!(
         player_id = %session.player.player_id,
         game_id = %session.manifest.game_id,
@@ -931,8 +1091,13 @@ async fn mount_cartridge_entry(
                 Ok(notif) => {
                     match notif.method.as_str() {
                         METHOD_EVENT => {
-                            signals.event_gen.fetch_add(1, Ordering::Release);
-                            signals.event_wakeup.notify_one();
+                            let seq = notif.params.get("seq").and_then(Value::as_u64);
+                            let is_high = notif
+                                .params
+                                .get("urgency")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| u.eq_ignore_ascii_case("high"));
+                            signals.record_event(seq, is_high);
                             session_bg.player.telemetry.emit(
                                 &session_bg.player.player_id,
                                 Some(&session_bg.session_id),
@@ -942,13 +1107,19 @@ async fn mount_cartridge_entry(
                             tracing::debug!(params = %notif.params, "ogap event received");
                         }
                         METHOD_ACTION_RESULT => {
-                            if let Ok(ar) = serde_json::from_value(notif.params)
-                                && let Err(e) = session_bg.handle_action_result(ar).await
+                            if let Ok(ar) =
+                                serde_json::from_value::<ActionResultNotification>(notif.params)
                             {
-                                tracing::warn!(error = %e, "action_result handling error");
+                                let handle = ar.action_handle.clone();
+                                let status = ar.status.clone();
+                                if let Err(e) = session_bg.handle_action_result(ar).await {
+                                    tracing::warn!(error = %e, "action_result handling error");
+                                }
+                                signals.record_action_result(handle, status);
+                            } else {
+                                signals.action_result_gen.fetch_add(1, Ordering::Release);
+                                signals.action_result_notify.notify_waiters();
                             }
-                            signals.action_result_gen.fetch_add(1, Ordering::Release);
-                            signals.action_result_notify.notify_waiters();
                         }
                         METHOD_DECISION_FRAME => {
                             if let Ok(frame) = serde_json::from_value::<DecisionFrame>(notif.params) {
@@ -1284,5 +1455,125 @@ mod tests {
                 "cross-game playbook injection must be blocked"
             );
         }
+    }
+
+    #[test]
+    fn wave1_stall_guard_strips_volatile_keys_and_productivity_requires_completed_non_wait() {
+        let ignore = default_ignore_volatile_keys();
+        let mut m1 = Map::new();
+        m1.insert("active_scene".into(), json!("in_match"));
+        m1.insert(
+            "in_match".into(),
+            json!({ "stage": "3-2", "countdown_sec": 29, "gold": 50 }),
+        );
+        let mut m2 = Map::new();
+        m2.insert("active_scene".into(), json!("in_match"));
+        m2.insert(
+            "in_match".into(),
+            json!({ "stage": "3-2", "countdown_sec": 18, "gold": 50 }),
+        );
+        assert_eq!(
+            canonicalize_meta_for_stall_guard(&m1, &ignore),
+            canonicalize_meta_for_stall_guard(&m2, &ignore),
+            "countdown_sec changes must not bust StallGuard signature"
+        );
+
+        let signals = BridgeSignals::new();
+        let accepted = vec![
+            ("h_fail".to_string(), "equip_item".to_string()),
+            ("h_wait".to_string(), "wait".to_string()),
+        ];
+        assert!(!signals.all_handles_settled(&accepted));
+        signals.record_action_result(
+            "h_fail".into(),
+            harness_core::ogap::ActionExecutionStatus::Failed,
+        );
+        signals.record_action_result(
+            "h_wait".into(),
+            harness_core::ogap::ActionExecutionStatus::Completed,
+        );
+        assert!(signals.all_handles_settled(&accepted));
+        assert!(
+            !signals.has_completed_non_wait(&accepted),
+            "failed action + completed wait must NOT count as productive action"
+        );
+
+        let accepted2 = vec![("h_ok".to_string(), "move_to".to_string())];
+        signals.record_action_result(
+            "h_ok".into(),
+            harness_core::ogap::ActionExecutionStatus::Completed,
+        );
+        assert!(signals.has_completed_non_wait(&accepted2));
+
+        // Mid-deliberation High-urgency event advances both event_gen and high_urgency_event_gen
+        let pre_ev = signals.event_gen.load(Ordering::Acquire);
+        let pre_hi = signals.high_urgency_event_gen.load(Ordering::Acquire);
+        signals.record_event(Some(42), true);
+        assert!(signals.event_gen.load(Ordering::Acquire) > pre_ev);
+        assert!(signals.high_urgency_event_gen.load(Ordering::Acquire) > pre_hi);
+        assert_eq!(signals.last_event_seq.load(Ordering::Acquire), 42);
+
+        // Retry classification & non-chat query hint
+        assert!(is_retryable_act_error("rpc error -32005: queue full"));
+        assert!(is_retryable_act_error("rpc error -32004: rate limited"));
+        assert!(!is_retryable_act_error("rpc error -32009: forbidden_zone"));
+
+        let obs = harness_core::ogap::ObserveResult {
+            session_id: "s1".into(),
+            channel: "screen_state".into(),
+            state_version: 2,
+            captured_at: Utc::now(),
+            trusted_meta: {
+                let mut tm = Map::new();
+                tm.insert("active_scene".into(), json!("in_match"));
+                tm.insert("in_match".into(), json!({ "phase": "prep" }));
+                tm
+            },
+            untrusted_fields: Map::new(),
+            image_ref: None,
+        };
+        let hint = build_deliberation_query_hint(&obs, Some("pivot economy endgame"));
+        assert!(hint.contains("in_match") && hint.contains("prep") && hint.contains("economy"));
+    }
+
+    #[tokio::test]
+    async fn wave1_dynamic_settle_budget_and_kpi_reflection_context() {
+        let hs = MockOgapPlugin::new()
+            .handshake(harness_core::ogap::HandshakeParams {
+                protocol_ver: harness_core::ogap::OGAP_PROTOCOL_VERSION.into(),
+                auth: PlayerAuth {
+                    kind: PlayerAuthKind::PlayerCredentials,
+                    account_id: "tester".into(),
+                    secret: "secret".into(),
+                },
+                resume_session_id: None,
+                last_acked_seq: None,
+            })
+            .await
+            .unwrap();
+        let budget_empty = compute_settle_budget_ms(&hs.manifest, &[]);
+        assert_eq!(budget_empty, 0);
+        let budget_one = compute_settle_budget_ms(
+            &hs.manifest,
+            &[("h1".into(), "move_to".into())],
+        );
+        assert!((400..=15_000).contains(&budget_one));
+        let many: Vec<(String, String)> = (0..60)
+            .map(|i| (format!("h{i}"), "move_to".into()))
+            .collect();
+        assert_eq!(compute_settle_budget_ms(&hs.manifest, &many), 15_000);
+
+        let mut kpi = SessionKpiAccumulator {
+            ticks: 12,
+            actions_accepted: 8,
+            actions_completed: 7,
+            actions_failed: 1,
+            ..Default::default()
+        };
+        let rc = kpi.build_reflection_context(&hs.manifest);
+        assert!(!rc.available_actions.is_empty());
+        assert_eq!(rc.session_kpi.as_ref().unwrap()["actions_completed"], 7);
+        kpi.reset_for_next_session();
+        assert_eq!(kpi.ticks, 0);
     }
 }

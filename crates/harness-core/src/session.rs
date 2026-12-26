@@ -151,12 +151,24 @@ impl SessionRuntime {
         auth: PlayerAuth,
         risk_cfg: RiskGovernorConfig,
     ) -> Result<Arc<Self>> {
+        Self::connect_with_resume(player, plugin, decision_brain, auth, risk_cfg, None, None).await
+    }
+
+    pub async fn connect_with_resume(
+        player: Arc<PlayerRuntime>,
+        plugin: Arc<dyn OgapPlugin>,
+        decision_brain: Arc<dyn DecisionBrainProvider>,
+        auth: PlayerAuth,
+        risk_cfg: RiskGovernorConfig,
+        resume_session_id: Option<String>,
+        last_acked_seq: Option<u64>,
+    ) -> Result<Arc<Self>> {
         let hs = plugin
             .handshake(HandshakeParams {
                 protocol_ver: OGAP_PROTOCOL_VERSION.into(),
                 auth,
-                resume_session_id: None,
-                last_acked_seq: None,
+                resume_session_id,
+                last_acked_seq,
             })
             .await
             .map_err(|e| HarnessError::Adapter(format!("handshake error {}: {}", e.code, e.message)))?;

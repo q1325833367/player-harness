@@ -629,6 +629,10 @@ pub struct SlowBrainResponse {
     /// ticks and forwarded to the Fast Brain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_stance: Option<String>,
+    /// True when the Slow Brain explicitly emitted `"active_stance": null` to clear an existing stance
+    /// (distinct from omitting `active_stance`, which preserves the current stance).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_active_stance: bool,
     /// Optional cartridge lifecycle command (`mount` / `unmount` / `switch`), enforced against the operator allowlist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_control: Option<SessionControlCommand>,
@@ -1069,18 +1073,33 @@ fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrai
 
 fn parse_slow_brain_json(raw: &str, provider_tag: &str) -> Result<SlowBrainResponse> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) returned empty output"
+        )));
+    }
     let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
         &trimmed[s..=e]
     } else {
-        trimmed
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) output contains no JSON object: {}",
+            truncate_chars_with_suffix(trimmed, 160, "...")
+        )));
     };
-    let val: Value = serde_json::from_str(json_slice).unwrap_or_else(|_| {
-        json!({
-            "thought_summary": trimmed,
-            "proposed_actions": [],
-            "memory_writes": []
-        })
-    });
+    let val: Value = serde_json::from_str(json_slice).map_err(|e| {
+        HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) malformed JSON: {e} (snippet: {})",
+            truncate_chars_with_suffix(json_slice, 160, "...")
+        ))
+    })?;
+    if !val.is_object() {
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) JSON root must be an object"
+        )));
+    }
+    let clear_active_stance = val
+        .get("active_stance")
+        .is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
     Ok(SlowBrainResponse {
         thought_summary: val
             .get("thought_summary")
@@ -1124,6 +1143,7 @@ fn parse_slow_brain_json(raw: &str, provider_tag: &str) -> Result<SlowBrainRespo
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(240).collect()),
+        clear_active_stance,
         session_control: val
             .get("session_control")
             .cloned()
@@ -1564,6 +1584,18 @@ mod tests {
                 reason: "friend invited me".into()
             })
         );
+        assert!(!parsed_sw.clear_active_stance);
+
+        // Explicit `"active_stance": null` sets clear_active_stance=true; omitted leaves it false
+        let raw_clear = r#"{"thought_summary":"match over","active_stance":null}"#;
+        let parsed_clr = parse_slow_brain_json(raw_clear, "test").unwrap();
+        assert!(parsed_clr.active_stance.is_none());
+        assert!(parsed_clr.clear_active_stance);
+
+        // Malformed / non-JSON output MUST return explicit Err (never silent Ok!)
+        assert!(parse_slow_brain_json("not valid json at all", "test").is_err());
+        assert!(parse_slow_brain_json("{broken json", "test").is_err());
+        assert!(parse_slow_brain_json("   ", "test").is_err());
     }
 
     #[test]

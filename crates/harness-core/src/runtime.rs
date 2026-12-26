@@ -224,6 +224,18 @@ impl ExternalContactChannel for InMemoryContactChannel {
 
 // ======================== Always-On PlayerRuntime (M2 + M3) ========================
 
+/// Optional generic session metadata supplied to post-session reflective consolidation so the
+/// Slow Brain synthesizes manifest-valid Playbooks and KPI-grounded lessons.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReflectionContext {
+    #[serde(default)]
+    pub available_actions: Vec<String>,
+    #[serde(default)]
+    pub decision_contexts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kpi: Option<serde_json::Value>,
+}
+
 /// Always-on autonomous player lifecycle container (survives across games and offline periods).
 pub struct PlayerRuntime {
     pub player_id: String,
@@ -342,14 +354,23 @@ impl PlayerRuntime {
         Ok(created)
     }
 
-    /// Slow-Brain Reflective Sleep Consolidation: distills unconsolidated trusted episodic
-    /// memories into concise reusable `Reflection` lessons and optional game-scoped `Playbook`s,
-    /// while strictly preserving `ExternalUntrusted` taint (any tainted group bypasses playbook
-    /// synthesis and retains `ExternalUntrusted` provenance). Falls back cleanly to deterministic
-    /// consolidation if the Slow Brain call fails.
+    /// Slow-Brain Reflective Sleep Consolidation (backward-compatible wrapper with no extra context).
     pub async fn run_reflective_consolidation(
         &self,
         batch_limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        self.run_reflective_consolidation_with_context(batch_limit, None)
+            .await
+    }
+
+    /// Slow-Brain Reflective Sleep Consolidation with optional [`ReflectionContext`]
+    /// (`available_actions`, `decision_contexts`, `session_kpi`): distills unconsolidated trusted
+    /// episodic memories into concise reusable `Reflection` lessons and optional game-scoped
+    /// `Playbook`s, while strictly preserving `ExternalUntrusted` taint.
+    pub async fn run_reflective_consolidation_with_context(
+        &self,
+        batch_limit: usize,
+        reflection_ctx: Option<&ReflectionContext>,
     ) -> Result<Vec<MemoryEntry>> {
         let episodic = {
             let mem = self
@@ -409,19 +430,32 @@ impl PlayerRuntime {
                             })
                         })
                         .collect();
+                    let mut ctx_obj = json!({
+                        "mode": "post_session_reflection",
+                        "game_id": game_id,
+                        "episodic_events": event_items,
+                        "instruction": "Distill the episodic events into 1-3 concrete, reusable tactical lessons in `thought_summary` (and optionally reusable `playbook_writes` using ONLY actions in `available_actions` and contexts in `decision_contexts`). Return empty `proposed_actions`."
+                    });
+                    let mut avail_actions = Vec::new();
+                    if let Some(rc) = reflection_ctx
+                        && let Some(obj) = ctx_obj.as_object_mut()
+                    {
+                        if !rc.decision_contexts.is_empty() {
+                            obj.insert("decision_contexts".into(), json!(rc.decision_contexts));
+                        }
+                        if let Some(ref kpi) = rc.session_kpi {
+                            obj.insert("session_kpi".into(), kpi.clone());
+                        }
+                        avail_actions = rc.available_actions.clone();
+                    }
                     let req = crate::brain::SlowBrainRequest {
                         player_id: self.player_id.clone(),
                         game_id: (!game_id.is_empty()).then(|| game_id.clone()),
                         trigger_reason: "reflective_sleep_consolidation".into(),
-                        trusted_context: json!({
-                            "mode": "post_session_reflection",
-                            "game_id": game_id,
-                            "episodic_events": event_items,
-                            "instruction": "Distill the episodic events into 1-3 concrete, reusable tactical lessons in `thought_summary` (and optionally reusable `playbook_writes` if clear multi-step triggers exist). Return empty `proposed_actions`."
-                        }),
+                        trusted_context: ctx_obj,
                         untrusted_inputs: vec![],
                         memory_excerpts: vec![],
-                        available_actions: vec![],
+                        available_actions: avail_actions,
                         player_foundation: None,
                     };
                     match self.slow_brain.deliberate(&req).await {
@@ -789,5 +823,70 @@ mod tests {
                 .any(|e| e.layer == MemoryLayer::Reflection && e.content.contains("Distilled lesson")),
             "recall_for_deliberation must surface distilled Reflection lessons"
         );
+    }
+
+    #[tokio::test]
+    async fn reflective_consolidation_with_context_forwards_actions_contexts_and_kpi() {
+        struct CaptureBrain {
+            seen_actions: Mutex<Vec<String>>,
+            seen_ctx: Mutex<Option<serde_json::Value>>,
+        }
+        #[async_trait]
+        impl SlowBrainProvider for CaptureBrain {
+            async fn deliberate(
+                &self,
+                req: &crate::brain::SlowBrainRequest,
+            ) -> Result<SlowBrainResponse> {
+                *self.seen_actions.lock().unwrap() = req.available_actions.clone();
+                *self.seen_ctx.lock().unwrap() = Some(req.trusted_context.clone());
+                Ok(SlowBrainResponse {
+                    thought_summary: "KPI-grounded reflection lesson".into(),
+                    provider_tag: "capture".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let mem = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        mem.lock()
+            .unwrap()
+            .save_memory_scoped(
+                MemoryScope::Game("sim_game".into()),
+                "sim_game",
+                MemoryLayer::Episodic,
+                Provenance::SelfObservation,
+                "round_end",
+                "finished round with 12 actions",
+                0.7,
+            )
+            .unwrap();
+        let brain = Arc::new(CaptureBrain {
+            seen_actions: Mutex::new(Vec::new()),
+            seen_ctx: Mutex::new(None),
+        });
+        let rt = PlayerRuntime::new(
+            "p_kpi",
+            mem,
+            brain.clone(),
+            InMemoryTelemetrySink::new(),
+            InMemoryContactChannel::new(4),
+        );
+        let rc = ReflectionContext {
+            available_actions: vec!["move_to".into(), "cast_skill".into()],
+            decision_contexts: vec!["combat".into()],
+            session_kpi: Some(json!({ "actions_completed": 12 })),
+        };
+        let created = rt
+            .run_reflective_consolidation_with_context(10, Some(&rc))
+            .await
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            *brain.seen_actions.lock().unwrap(),
+            vec!["move_to".to_string(), "cast_skill".to_string()]
+        );
+        let ctx = brain.seen_ctx.lock().unwrap().clone().unwrap();
+        assert_eq!(ctx["decision_contexts"], json!(["combat"]));
+        assert_eq!(ctx["session_kpi"]["actions_completed"], 12);
     }
 }
