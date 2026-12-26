@@ -31,6 +31,7 @@ use harness_core::{
 use loop_helpers::{
     BridgeSignals, ReconnectState, SessionKpiAccumulator, build_deliberation_query_hint,
     canonicalize_meta_for_stall_guard, compute_settle_budget_ms, is_retryable_act_error,
+    should_reset_terminal_reflection,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -81,6 +82,11 @@ struct StallGuardConfig {
     /// Terminal scene identifiers that trigger post-session stance clearing & single reflection.
     #[serde(default = "default_terminal_scenes")]
     terminal_scenes: Vec<String>,
+    /// Active gameplay scene identifiers that re-arm terminal reflection for the next session
+    /// (prevents transient `unknown`/`mode_select`/`lobby` blips between terminal screens from
+    /// firing duplicate reflections).
+    #[serde(default = "default_active_gameplay_scenes")]
+    active_gameplay_scenes: Vec<String>,
 }
 
 impl Default for StallGuardConfig {
@@ -90,6 +96,7 @@ impl Default for StallGuardConfig {
             max_backoff_ms: default_max_backoff_ms(),
             ignore_volatile_keys: default_ignore_volatile_keys(),
             terminal_scenes: default_terminal_scenes(),
+            active_gameplay_scenes: default_active_gameplay_scenes(),
         }
     }
 }
@@ -118,6 +125,18 @@ fn default_terminal_scenes() -> Vec<String> {
         "post_match".into(),
         "game_over".into(),
         "match_ended".into(),
+    ]
+}
+
+fn default_active_gameplay_scenes() -> Vec<String> {
+    vec![
+        "in_match".into(),
+        "in_game".into(),
+        "playing".into(),
+        "combat".into(),
+        "active_match".into(),
+        "in_match_scout".into(),
+        "gameplay".into(),
     ]
 }
 
@@ -394,7 +413,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Main slow-brain autonomous deliberation, cartridge lifecycle & offline commitment loop
+    // Main slow-brain autonomous deliberation, cartridge lifecycle & offline commitment loop.
+    // Graceful shutdown watcher: catches Ctrl+C (and Ctrl+Break on Windows) so mounted sessions
+    // disconnect cleanly and SQLite WAL checkpoints to 0 B automatically.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let sd = shutdown.clone();
+        let sn = shutdown_notify.clone();
+        tokio::spawn(async move {
+            await_shutdown_signal().await;
+            tracing::info!("received shutdown signal; exiting autonomous loop cleanly");
+            sd.store(true, Ordering::Release);
+            sn.notify_waiters();
+        });
+    }
+
     let mut session_slow_usage = TokenUsage::default();
     let mut session_kpi = SessionKpiAccumulator::default();
     let mut tick: u64 = 0;
@@ -405,6 +439,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reflected_in_terminal_scene = false;
     let consolidating = Arc::new(AtomicBool::new(false));
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if let Some(limit) = max_ticks
             && tick >= limit
         {
@@ -451,7 +488,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         error = %re,
                         "plugin auto-reconnect attempt failed; retrying with backoff"
                     );
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &shutdown, &shutdown_notify).await {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -502,7 +541,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         pending_reconnect = Some(ReconnectState::new(prev_sid, resume_seq));
                     }
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if sleep_or_shutdown(Duration::from_millis(backoff_ms), &shutdown, &shutdown_notify).await {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -531,8 +572,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
             if in_terminal_scene {
                 current.session.set_active_stance(None).await;
-            } else if reflected_in_terminal_scene {
-                // Transitioned out of a reflected terminal scene into a fresh match/lobby:
+            } else if reflected_in_terminal_scene
+                && should_reset_terminal_reflection(
+                    active_scene_opt,
+                    &cfg.stall_guard.active_gameplay_scenes,
+                )
+            {
+                // Transitioned out of a reflected terminal scene into active gameplay:
                 // reset per-match KPIs so the next match's reflection starts clean.
                 reflected_in_terminal_scene = false;
                 session_kpi.reset_for_next_session();
@@ -644,7 +690,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let delib_started = Instant::now();
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
-            match slow_brain.deliberate(&req).await {
+            let delib_outcome = {
+                let sd_fut = shutdown_notify.notified();
+                tokio::pin!(sd_fut);
+                sd_fut.as_mut().enable();
+                if shutdown.load(Ordering::Acquire) {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = &mut sd_fut => None,
+                        res = slow_brain.deliberate(&req) => Some(res),
+                    }
+                }
+            };
+            let Some(delib_res) = delib_outcome else {
+                break;
+            };
+            match delib_res {
                 Ok(resp) => {
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
                     if let Some(ref u) = resp.usage {
@@ -770,6 +833,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settle_deadline =
                     tokio::time::Instant::now() + Duration::from_millis(budget_ms);
                 while !signals.all_handles_settled(&accepted_handles) {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     if signals.high_urgency_event_gen.load(Ordering::Acquire) != tick_high_event_gen
                     {
                         tracing::info!("breaking action settle early on High-urgency OGAP event");
@@ -780,15 +846,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     let notified = signals.action_result_notify.notified();
+                    let sd_fut = shutdown_notify.notified();
                     tokio::pin!(notified);
+                    tokio::pin!(sd_fut);
                     notified.as_mut().enable();
-                    if signals.all_handles_settled(&accepted_handles)
+                    sd_fut.as_mut().enable();
+                    if shutdown.load(Ordering::Acquire)
+                        || signals.all_handles_settled(&accepted_handles)
                         || signals.high_urgency_event_gen.load(Ordering::Acquire)
                             != tick_high_event_gen
                     {
                         break;
                     }
-                    let _ = tokio::time::timeout(settle_deadline - now, notified).await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut sd_fut => { break; }
+                        _ = tokio::time::sleep(settle_deadline - now) => { break; }
+                        _ = &mut notified => {}
+                    }
                 }
                 signals.tally_outcomes(&accepted_handles, &mut session_kpi);
                 // Productivity signal is true ONLY when >=1 non-wait action actually completed!
@@ -839,7 +914,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 player_foundation: cfg.player_foundation.clone(),
             };
             let delib_started = Instant::now();
-            match slow_brain.deliberate(&req).await {
+            let standby_outcome = {
+                let sd_fut = shutdown_notify.notified();
+                tokio::pin!(sd_fut);
+                sd_fut.as_mut().enable();
+                if shutdown.load(Ordering::Acquire) {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = &mut sd_fut => None,
+                        res = slow_brain.deliberate(&req) => Some(res),
+                    }
+                }
+            };
+            let Some(standby_res) = standby_outcome else {
+                break;
+            };
+            match standby_res {
                 Ok(resp) => {
                     if let Some(ref u) = resp.usage {
                         session_slow_usage.add_assign(u);
@@ -978,7 +1070,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
-        if max_ticks.is_some_and(|limit| tick >= limit) {
+        if shutdown.load(Ordering::Acquire) || max_ticks.is_some_and(|limit| tick >= limit) {
             break;
         }
 
@@ -987,7 +1079,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if mounted.is_some() && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
             repeat_count = 0;
             tracing::info!("event arrived during deliberation/settle; skipping idle sleep");
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            if sleep_or_shutdown(Duration::from_millis(100), &shutdown, &shutdown_notify).await {
+                break;
+            }
             continue;
         }
 
@@ -1021,19 +1115,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let sleep_deadline = tokio::time::Instant::now() + Duration::from_millis(sleep_ms);
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let now = tokio::time::Instant::now();
             if now >= sleep_deadline {
                 break;
             }
             let notified = signals.event_wakeup.notified();
+            let sd_fut = shutdown_notify.notified();
             tokio::pin!(notified);
+            tokio::pin!(sd_fut);
             notified.as_mut().enable();
+            sd_fut.as_mut().enable();
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
                 repeat_count = 0;
                 tracing::info!("woke immediately on incoming OGAP event");
                 break;
             }
             tokio::select! {
+                biased;
+                _ = &mut sd_fut => { break; }
                 _ = tokio::time::sleep(sleep_deadline - now) => { break; }
                 _ = notified => {
                     if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
@@ -1046,15 +1151,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Wait briefly if a background reflection task is already in flight so SQLite WAL checkpoints cleanly.
+    let drain_deadline = Instant::now() + Duration::from_secs(15);
+    while consolidating.load(Ordering::Acquire) && Instant::now() < drain_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     if let Some(m) = mounted {
-        let refl_ctx = session_kpi.build_reflection_context(&m.session.manifest);
-        let _ = player
-            .run_reflective_consolidation_with_context(20, Some(&refl_ctx))
-            .await;
-        let _ = m.session.graceful_disconnect("process_exit").await;
+        // Avoid duplicate reflections on shutdown (or blocking Ctrl+C on an extra CLI call).
+        if !reflected_in_terminal_scene
+            && !shutdown.load(Ordering::Acquire)
+            && !consolidating.load(Ordering::Acquire)
+        {
+            let refl_ctx = session_kpi.build_reflection_context(&m.session.manifest);
+            let _ = player
+                .run_reflective_consolidation_with_context(20, Some(&refl_ctx))
+                .await;
+        }
+        let reason = if shutdown.load(Ordering::Acquire) {
+            "ctrl_c_shutdown"
+        } else {
+            "process_exit"
+        };
+        let _ = m.session.graceful_disconnect(reason).await;
         m.notif_task.abort();
     }
+    if let Ok(mem) = player.memory.lock()
+        && let Err(e) = mem.checkpoint_wal_truncate()
+    {
+        tracing::warn!(error = %e, "sqlite WAL checkpoint on shutdown failed");
+    } else {
+        tracing::info!("graceful shutdown complete; sqlite WAL checkpointed cleanly");
+    }
     Ok(())
+}
+
+async fn await_shutdown_signal() {
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut cb) = ctrl_break {
+                    let _ = cb.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn sleep_or_shutdown(
+    dur: Duration,
+    shutdown: &AtomicBool,
+    shutdown_notify: &tokio::sync::Notify,
+) -> bool {
+    let sd_fut = shutdown_notify.notified();
+    tokio::pin!(sd_fut);
+    sd_fut.as_mut().enable();
+    if shutdown.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = &mut sd_fut => true,
+        _ = tokio::time::sleep(dur) => shutdown.load(Ordering::Acquire),
+    }
 }
 
 struct MountedCartridge {
@@ -1603,5 +1771,21 @@ mod tests {
         assert_eq!(rc_state.next_backoff_ms(), 5000);
         assert_eq!(rc_state.resume_session_id, "sess_prev");
         assert_eq!(rc_state.last_acked_seq, Some(42));
+
+        // Fix 7: terminal reflection dedup resets ONLY on active gameplay scenes, NOT transient
+        // `unknown`/`mode_select`/`lobby`/`match_room`/`loading` blips between post_match sub-screens!
+        let active_scenes = default_active_gameplay_scenes();
+        for transient in [None, Some("unknown"), Some("mode_select"), Some("lobby"), Some("match_room"), Some("loading"), Some("post_match")] {
+            assert!(
+                !should_reset_terminal_reflection(transient, &active_scenes),
+                "transient/non-gameplay scene {transient:?} must NOT reset reflected_in_terminal_scene"
+            );
+        }
+        for gameplay in [Some("in_match"), Some("in_game"), Some("playing"), Some("combat")] {
+            assert!(
+                should_reset_terminal_reflection(gameplay, &active_scenes),
+                "active gameplay scene {gameplay:?} MUST reset reflected_in_terminal_scene for next session"
+            );
+        }
     }
 }

@@ -102,6 +102,16 @@ pub(crate) fn build_deliberation_query_hint(
     terms.join(" ")
 }
 
+/// Returns true ONLY when `active_scene` is a configured active gameplay scene (so transient
+/// `unknown` / `mode_select` / `lobby` / `loading` blips between terminal post-match sub-screens
+/// never reset terminal-scene reflection deduplication and trigger duplicate reflections).
+pub(crate) fn should_reset_terminal_reflection(
+    active_scene: Option<&str>,
+    active_gameplay_scenes: &[String],
+) -> bool {
+    active_scene.is_some_and(|s| active_gameplay_scenes.iter().any(|g| g == s))
+}
+
 /// Computes a dynamic post-dispatch settle timeout by summing manifest `estimated_duration_ms`
 /// across accepted actions (+350ms slack), clamped to `[400ms, 15_000ms]`.
 pub(crate) fn compute_settle_budget_ms(

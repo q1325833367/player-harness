@@ -303,6 +303,14 @@ impl PlayerMemoryStore {
         Ok(())
     }
 
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so file-backed SQLite databases leave `0 B` WAL
+    /// on disk after graceful shutdown.
+    pub fn checkpoint_wal_truncate(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     // ---------------- Layer 1 & 2: Scoped Provenance Memories ----------------
 
     #[allow(clippy::too_many_arguments)]
@@ -1559,5 +1567,49 @@ mod tests {
             .recall_memories_scoped("scout", Some("game_z"), 5)
             .unwrap();
         assert!(after_del.is_empty(), "deleted memory must be removed from memories_fts");
+    }
+
+    #[test]
+    fn wal_checkpoint_truncate_zeroes_wal_on_file_backed_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "harness_wal_chk_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("player.sqlite");
+        {
+            let store = PlayerMemoryStore::open(&db_path).unwrap();
+            for i in 0..5 {
+                store
+                    .save_memory_scoped(
+                        MemoryScope::Game("g1".into()),
+                        "g1",
+                        MemoryLayer::Episodic,
+                        Provenance::SelfObservation,
+                        "test",
+                        &format!("wal test entry {i}"),
+                        0.6,
+                    )
+                    .unwrap();
+            }
+            store.checkpoint_wal_truncate().unwrap();
+            let wal_path = dir.join("player.sqlite-wal");
+            if wal_path.exists() {
+                assert_eq!(
+                    std::fs::metadata(&wal_path).unwrap().len(),
+                    0,
+                    "WAL file must be truncated to 0 bytes after checkpoint_wal_truncate"
+                );
+            }
+        }
+        let wal_path = dir.join("player.sqlite-wal");
+        assert!(
+            !wal_path.exists() || std::fs::metadata(&wal_path).unwrap().len() == 0,
+            "WAL file must be absent or 0 bytes after clean close"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
