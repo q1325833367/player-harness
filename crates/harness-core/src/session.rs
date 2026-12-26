@@ -198,13 +198,14 @@ impl SessionRuntime {
         self.state.lock().await.lease.clone()
     }
 
-    /// Sets a bounded 1-line tactical stance (<=120 chars) from the Slow Brain for the Fast Brain.
+    /// Sets a bounded running tactical stance/plan (<=240 chars) from the Slow Brain,
+    /// persisted across Slow Brain ticks and forwarded to the Fast Brain.
     pub async fn set_active_stance(&self, stance: Option<String>) {
         let bounded = stance
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(120).collect());
+            .map(|s| s.chars().take(240).collect());
         self.state.lock().await.active_stance = bounded;
     }
 

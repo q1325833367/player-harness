@@ -16,7 +16,8 @@ pub use brain::{
     DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
     HttpDecisionsProvider, HttpJsonTransport, KeepAliveHttpTransport, MockSlowBrain,
     OpenAiCompatConfig, OpenAiCompatSlowBrain, ProposedAction, ProposedCommitmentWrite,
-    ProposedContactUpdate, ProposedMemoryWrite, RuleMockDecisionBrain, SessionControlCommand,
+    ProposedContactUpdate, ProposedMemoryWrite, ProposedPlaybookWrite, RuleMockDecisionBrain,
+    SessionControlCommand,
     SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, SystemCurlTransport, TokenUsage,
     UntrustedSnippet,
 };

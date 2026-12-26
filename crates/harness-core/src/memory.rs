@@ -525,8 +525,40 @@ impl PlayerMemoryStore {
         Ok(out)
     }
 
-    /// Unified deliberation recall: always pins scoped `Semantic` knowledge alongside FTS matches
-    /// (when `query` is non-empty) or recent scoped memories, deduplicated by memory ID.
+    /// Returns recent `Reflection` lessons scoped to `global` + optional `active_game_id` so
+    /// consolidated cross-match experience always surfaces during deliberation.
+    pub fn list_reflection_memories_scoped(
+        &self,
+        active_game_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let game_scope = active_game_id
+            .map(|g| format!("game:{g}"))
+            .unwrap_or_else(|| "global".to_string());
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
+            FROM memories
+            WHERE layer = 'reflection'
+              AND (scope = 'global' OR scope = ?1)
+            ORDER BY importance DESC, id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Unified deliberation recall: pins scoped `Semantic` knowledge + recent `Reflection`
+    /// lessons alongside FTS matches (when `query` is non-empty) or recent scoped memories,
+    /// deduplicated by memory ID.
     pub fn recall_for_deliberation(
         &self,
         query: &str,
@@ -536,6 +568,13 @@ impl PlayerMemoryStore {
     ) -> Result<Vec<MemoryEntry>> {
         let mut out = self.list_semantic_memories_scoped(active_game_id, semantic_limit)?;
         let mut seen: std::collections::HashSet<i64> = out.iter().map(|m| m.id).collect();
+
+        let reflection_limit = recent_limit.clamp(1, 3);
+        for m in self.list_reflection_memories_scoped(active_game_id, reflection_limit)? {
+            if seen.insert(m.id) {
+                out.push(m);
+            }
+        }
 
         let mut dynamic = if !query.trim().is_empty() {
             self.recall_memories_scoped(query, active_game_id, recent_limit)?
@@ -818,6 +857,55 @@ impl PlayerMemoryStore {
             "#,
         )?;
         let rows = stmt.query_map(params![game_id, context_id, max_k as i64], |r| {
+            let trig_s: String = r.get(4)?;
+            let steps_s: String = r.get(5)?;
+            let retired_i: i64 = r.get(10)?;
+            let ts: String = r.get(11)?;
+            let updated_at = DateTime::parse_from_rfc3339(&ts)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(Playbook {
+                id: r.get(0)?,
+                game_id: r.get(1)?,
+                context_id: r.get(2)?,
+                name: r.get(3)?,
+                trigger_conditions: serde_json::from_str(&trig_s).unwrap_or(Value::Null),
+                steps: serde_json::from_str(&steps_s).unwrap_or_default(),
+                attempts: r.get(6)?,
+                successes: r.get(7)?,
+                avg_outcome_score: r.get(8)?,
+                last_causal_note: r.get(9)?,
+                retired: retired_i != 0,
+                updated_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns at most `max_k` active, non-retired Playbooks across all contexts for a specific
+    /// `game_id` so the Slow Brain can review and evolve its own learned playbooks.
+    pub fn list_active_playbooks_for_game(
+        &self,
+        game_id: &str,
+        max_k: usize,
+    ) -> Result<Vec<Playbook>> {
+        if max_k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, game_id, context_id, name, trigger_conditions, steps_json, attempts, successes, avg_outcome_score, last_causal_note, retired, updated_at
+            FROM playbooks
+            WHERE game_id = ?1 AND retired = 0
+            ORDER BY avg_outcome_score DESC, successes DESC, id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_id, max_k as i64], |r| {
             let trig_s: String = r.get(4)?;
             let steps_s: String = r.get(5)?;
             let retired_i: i64 = r.get(10)?;

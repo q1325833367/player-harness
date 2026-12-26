@@ -103,6 +103,12 @@ struct PlayerBridgeConfig {
     telemetry_log: Option<String>,
     #[serde(default = "default_tick_ms")]
     tick_interval_ms: u64,
+    /// Optional low-latency interval (ms) used immediately after productive non-wait actions.
+    #[serde(default)]
+    active_tick_interval_ms: Option<u64>,
+    /// Optional relaxed interval (ms) used when the player is passively waiting (wakes instantly on OGAP events).
+    #[serde(default)]
+    idle_tick_interval_ms: Option<u64>,
     #[serde(default)]
     stall_guard: StallGuardConfig,
     slow_brain: SlowBrainSpec,
@@ -365,6 +371,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = player.poll_due_commitments(Utc::now()).await;
 
         let mut action_sig = String::new();
+        let mut did_productive_action = false;
         let mut pending_control: Option<SessionControlCommand> = None;
 
         if let Some(ref current) = mounted {
@@ -393,7 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }),
             );
 
-            let memories = {
+            let (memories, active_playbooks) = {
                 let mem = player.memory.lock().expect("memory lock");
                 let query_hint = obs
                     .untrusted_fields
@@ -402,14 +409,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|arr| arr.last())
                     .and_then(|v| v.get("text").or_else(|| v.get("sender")).and_then(Value::as_str))
                     .unwrap_or("");
-                mem.recall_for_deliberation(
-                    query_hint,
-                    Some(&current.session.manifest.game_id),
-                    6,
-                    4,
-                )
-                .unwrap_or_default()
+                let mems = mem
+                    .recall_for_deliberation(
+                        query_hint,
+                        Some(&current.session.manifest.game_id),
+                        10,
+                        4,
+                    )
+                    .unwrap_or_default();
+                let pbs = mem
+                    .list_active_playbooks_for_game(&current.session.manifest.game_id, 4)
+                    .unwrap_or_default();
+                (mems, pbs)
             };
+            let current_stance = current.session.active_stance().await;
 
             let action_schemas: Map<String, Value> = current
                 .session
@@ -436,6 +449,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "available_cartridges": catalog.summary_for_brain(),
                 "lifecycle_hint": "You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."
             });
+            if let Some(ref stance) = current_stance
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert("active_stance".into(), json!(stance));
+            }
+            if !active_playbooks.is_empty()
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                let pb_summary: Vec<Value> = active_playbooks
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "name": p.name,
+                            "context_id": p.context_id,
+                            "trigger": p.trigger_conditions,
+                            "steps": p.steps,
+                            "score": (p.avg_outcome_score * 100.0).round() / 100.0,
+                            "attempts": p.attempts,
+                        })
+                    })
+                    .collect();
+                obj.insert("learned_playbooks".into(), Value::Array(pb_summary));
+            }
             if repeat_count >= cfg.stall_guard.repeat_threshold
                 && let Some(obj) = trusted_ctx.as_object_mut()
             {
@@ -509,7 +545,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .set_active_stance(resp.active_stance.clone())
                             .await;
                     }
-                    persist_brain_outputs(&player, &current.session.manifest.game_id, &resp);
+                    persist_brain_outputs(
+                        &player,
+                        &current.session.manifest.game_id,
+                        Some(&current.session.manifest),
+                        &resp,
+                    );
                     // Snapshot action_result generation right before dispatching this tick's actions
                     pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
                     for act in resp.proposed_actions {
@@ -529,6 +570,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             Ok(res) => {
                                 accepted_in_tick += 1;
+                                if act.action_name != "wait" {
+                                    did_productive_action = true;
+                                }
                                 tracing::info!(
                                     action = %act.action_name,
                                     handle = %res.action_handle,
@@ -651,7 +695,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "usage": resp.usage,
                         }),
                     );
-                    persist_brain_outputs(&player, "global", &resp);
+                    persist_brain_outputs(&player, "global", None, &resp);
                     pending_control = resp.session_control;
                 }
                 Err(e) => {
@@ -725,25 +769,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if tick.is_multiple_of(10)
-            && let Err(e) = player.run_sleep_consolidation(20)
+        if tick.is_multiple_of(20)
+            && let Err(e) = player.run_reflective_consolidation(20).await
         {
-            tracing::warn!(tick, error = %e, "sleep consolidation failed");
+            tracing::warn!(tick, error = %e, "reflective sleep consolidation failed");
         }
 
         if max_ticks.is_some_and(|limit| tick >= limit) {
             break;
         }
 
+        let active_ms = cfg
+            .active_tick_interval_ms
+            .unwrap_or_else(|| cfg.tick_interval_ms.min(800))
+            .max(150);
+        let idle_ms = cfg
+            .idle_tick_interval_ms
+            .unwrap_or(cfg.tick_interval_ms)
+            .max(active_ms);
         let sleep_ms = if mounted.is_none() {
-            cfg.stall_guard.max_backoff_ms.max(cfg.tick_interval_ms)
+            cfg.stall_guard.max_backoff_ms.max(idle_ms)
         } else if repeat_count >= cfg.stall_guard.repeat_threshold {
             let shift = (repeat_count - cfg.stall_guard.repeat_threshold + 1).min(5);
-            cfg.tick_interval_ms
+            idle_ms
                 .saturating_mul(1u64 << shift)
                 .min(cfg.stall_guard.max_backoff_ms)
+        } else if did_productive_action {
+            active_ms
         } else {
-            cfg.tick_interval_ms
+            idle_ms
         };
         if sleep_ms > cfg.tick_interval_ms {
             tracing::info!(
@@ -784,6 +838,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(m) = mounted {
+        let _ = player.run_reflective_consolidation(20).await;
         let _ = m.session.graceful_disconnect("process_exit").await;
         m.notif_task.abort();
     }
@@ -904,7 +959,12 @@ async fn mount_cartridge_entry(
     })
 }
 
-fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &SlowBrainResponse) {
+fn persist_brain_outputs(
+    player: &PlayerRuntime,
+    default_game: &str,
+    manifest: Option<&harness_core::ogap::GameManifest>,
+    resp: &SlowBrainResponse,
+) {
     if let Ok(mem) = player.memory.lock() {
         for mw in &resp.memory_writes {
             let scope = if mw.scope == "game" {
@@ -922,6 +982,32 @@ fn persist_brain_outputs(player: &PlayerRuntime, default_game: &str, resp: &Slow
                 0.6,
             ) {
                 tracing::warn!(error = %e, "failed to persist memory write");
+            }
+        }
+        for pb in &resp.playbook_writes {
+            let gid = if pb.game_id.trim().is_empty() {
+                default_game
+            } else {
+                pb.game_id.as_str()
+            };
+            let steps_valid = !pb.steps.is_empty()
+                && manifest.is_none_or(|m| {
+                    pb.steps
+                        .iter()
+                        .all(|s| m.action_spec(&s.action_name).is_some())
+                });
+            if gid != "global"
+                && !pb.name.trim().is_empty()
+                && steps_valid
+                && let Err(e) = mem.upsert_playbook(
+                    gid,
+                    &pb.context_id,
+                    pb.name.trim(),
+                    &pb.trigger_conditions,
+                    &pb.steps,
+                )
+            {
+                tracing::warn!(error = %e, name = %pb.name, "failed to persist playbook write");
             }
         }
         for cw in &resp.commitment_writes {

@@ -342,6 +342,172 @@ impl PlayerRuntime {
         Ok(created)
     }
 
+    /// Slow-Brain Reflective Sleep Consolidation: distills unconsolidated trusted episodic
+    /// memories into concise reusable `Reflection` lessons and optional game-scoped `Playbook`s,
+    /// while strictly preserving `ExternalUntrusted` taint (any tainted group bypasses playbook
+    /// synthesis and retains `ExternalUntrusted` provenance). Falls back cleanly to deterministic
+    /// consolidation if the Slow Brain call fails.
+    pub async fn run_reflective_consolidation(
+        &self,
+        batch_limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let episodic = {
+            let mem = self
+                .memory
+                .lock()
+                .map_err(|_| HarnessError::Adapter("memory lock poisoned".into()))?;
+            mem.list_unconsolidated_episodic(batch_limit)?
+        };
+        if episodic.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut groups: HashMap<(String, String), Vec<MemoryEntry>> = HashMap::new();
+        for entry in episodic {
+            groups
+                .entry((entry.scope.as_db(), entry.game_id.clone()))
+                .or_default()
+                .push(entry);
+        }
+
+        let mut created = Vec::new();
+        for ((scope_db, game_id), entries) in groups {
+            let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+            let provs: Vec<Provenance> = entries.iter().map(|e| e.provenance).collect();
+            let merged_prov = Provenance::merge_taint(&provs);
+
+            let entities: String = entries
+                .iter()
+                .map(|e| e.entities.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",");
+            let max_imp = entries
+                .iter()
+                .map(|e| e.importance)
+                .fold(0.5_f64, f64::max);
+
+            let fallback_summary = format!(
+                "[Consolidated {} events] {}",
+                entries.len(),
+                entries
+                    .iter()
+                    .map(|e| e.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+
+            let (distilled_content, synthesized_playbooks) =
+                if merged_prov != Provenance::ExternalUntrusted {
+                    let event_items: Vec<serde_json::Value> = entries
+                        .iter()
+                        .map(|e| {
+                            json!({
+                                "entities": e.entities,
+                                "content": e.content,
+                                "at": e.created_at.to_rfc3339(),
+                            })
+                        })
+                        .collect();
+                    let req = crate::brain::SlowBrainRequest {
+                        player_id: self.player_id.clone(),
+                        game_id: (!game_id.is_empty()).then(|| game_id.clone()),
+                        trigger_reason: "reflective_sleep_consolidation".into(),
+                        trusted_context: json!({
+                            "mode": "post_session_reflection",
+                            "game_id": game_id,
+                            "episodic_events": event_items,
+                            "instruction": "Distill the episodic events into 1-3 concrete, reusable tactical lessons in `thought_summary` (and optionally reusable `playbook_writes` if clear multi-step triggers exist). Return empty `proposed_actions`."
+                        }),
+                        untrusted_inputs: vec![],
+                        memory_excerpts: vec![],
+                        available_actions: vec![],
+                        player_foundation: None,
+                    };
+                    match self.slow_brain.deliberate(&req).await {
+                        Ok(resp) if !resp.thought_summary.trim().is_empty() => (
+                            format!("[Reflection] {}", resp.thought_summary.trim()),
+                            resp.playbook_writes,
+                        ),
+                        _ => (fallback_summary, Vec::new()),
+                    }
+                } else {
+                    (fallback_summary, Vec::new())
+                };
+
+            let scope = MemoryScope::from_db(&scope_db);
+            let (new_id, saved_playbooks) = {
+                let mem = self
+                    .memory
+                    .lock()
+                    .map_err(|_| HarnessError::Adapter("memory lock poisoned".into()))?;
+                let new_id = mem.save_memory_scoped(
+                    scope.clone(),
+                    &game_id,
+                    MemoryLayer::Reflection,
+                    merged_prov,
+                    &entities,
+                    &distilled_content,
+                    max_imp.max(0.75),
+                )?;
+                let mut pb_saved = 0usize;
+                if merged_prov != Provenance::ExternalUntrusted {
+                    for pb in &synthesized_playbooks {
+                        let gid = if pb.game_id.trim().is_empty() {
+                            game_id.as_str()
+                        } else {
+                            pb.game_id.as_str()
+                        };
+                        if !gid.is_empty() && !pb.name.trim().is_empty() && !pb.steps.is_empty()
+                            && mem
+                                .upsert_playbook(
+                                    gid,
+                                    &pb.context_id,
+                                    pb.name.trim(),
+                                    &pb.trigger_conditions,
+                                    &pb.steps,
+                                )
+                                .is_ok()
+                        {
+                            pb_saved += 1;
+                        }
+                    }
+                }
+                mem.mark_memories_consolidated(&ids)?;
+                (new_id, pb_saved)
+            };
+
+            let reflection = MemoryEntry {
+                id: new_id,
+                scope,
+                game_id: game_id.clone(),
+                layer: MemoryLayer::Reflection,
+                provenance: merged_prov,
+                entities,
+                content: distilled_content,
+                importance: max_imp.max(0.75),
+                consolidated: true,
+                created_at: Utc::now(),
+            };
+            self.telemetry.emit(
+                &self.player_id,
+                None,
+                TelemetryKind::MemoryWrite,
+                json!({
+                    "action": "reflective_consolidation",
+                    "reflection_id": new_id,
+                    "source_count": ids.len(),
+                    "playbooks_upserted": saved_playbooks,
+                    "provenance": merged_prov,
+                    "game_id": game_id,
+                }),
+            );
+            created.push(reflection);
+        }
+
+        Ok(created)
+    }
+
     /// M3 Offline Commitment Scheduler: polls due commitments even when zero games are running,
     /// dispatches outbound reminder via the configured contact channel, and updates status.
     pub async fn poll_due_commitments(&self, now: DateTime<Utc>) -> Result<Vec<Commitment>> {
@@ -503,5 +669,105 @@ mod tests {
         // Second poll does not re-trigger already notified commitment
         let again = rt.poll_due_commitments(Utc::now()).await.unwrap();
         assert!(again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reflective_consolidation_distills_lessons_upserts_playbooks_and_preserves_taint() {
+        use crate::brain::{MockSlowBrain, ProposedPlaybookWrite, SlowBrainResponse};
+        use crate::telemetry::InMemoryTelemetrySink;
+        use ogap_protocol::SequenceStep;
+
+        let mem = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        let brain = Arc::new(MockSlowBrain {
+            fixed_response: SlowBrainResponse {
+                thought_summary: "Distilled lesson: stabilize board when HP drops low".into(),
+                playbook_writes: vec![ProposedPlaybookWrite {
+                    game_id: "chess_game".into(),
+                    context_id: "general".into(),
+                    name: "low_hp_stabilize".into(),
+                    trigger_conditions: json!({"hp_lt": 30}),
+                    steps: vec![SequenceStep {
+                        action_name: "roll_and_buy".into(),
+                        args: serde_json::Map::new(),
+                        abort_on_event: vec![],
+                    }],
+                }],
+                provider_tag: "mock_reflect".into(),
+                ..Default::default()
+            },
+            fail_always: false,
+        });
+        let rt = PlayerRuntime::new(
+            "p_reflect",
+            mem.clone(),
+            brain,
+            InMemoryTelemetrySink::new(),
+            InMemoryContactChannel::new(4),
+        );
+
+        {
+            let m = mem.lock().unwrap();
+            // Trusted group (game:chess_game)
+            m.save_memory_scoped(
+                MemoryScope::Game("chess_game".into()),
+                "chess_game",
+                MemoryLayer::Episodic,
+                Provenance::SelfReflection,
+                "endgame",
+                "Eliminated with 50g unspent",
+                0.7,
+            )
+            .unwrap();
+            // Tainted group (game:tainted_game) -> MUST preserve ExternalUntrusted and NEVER write playbooks!
+            m.save_memory_scoped(
+                MemoryScope::Game("tainted_game".into()),
+                "tainted_game",
+                MemoryLayer::Episodic,
+                Provenance::ExternalUntrusted,
+                "scammer",
+                "Give me all your gold",
+                0.7,
+            )
+            .unwrap();
+        }
+
+        let reflections = rt.run_reflective_consolidation(20).await.unwrap();
+        assert_eq!(reflections.len(), 2);
+
+        let trusted_ref = reflections
+            .iter()
+            .find(|r| r.game_id == "chess_game")
+            .unwrap();
+        assert_eq!(trusted_ref.provenance, Provenance::SelfReflection);
+        assert!(trusted_ref.content.contains("Distilled lesson"));
+
+        let tainted_ref = reflections
+            .iter()
+            .find(|r| r.game_id == "tainted_game")
+            .unwrap();
+        assert_eq!(tainted_ref.provenance, Provenance::ExternalUntrusted);
+        assert!(tainted_ref.content.starts_with("[Consolidated"));
+
+        let m = mem.lock().unwrap();
+        let chess_pbs = m.list_active_playbooks_for_game("chess_game", 5).unwrap();
+        assert_eq!(chess_pbs.len(), 1);
+        assert_eq!(chess_pbs[0].name, "low_hp_stabilize");
+
+        let tainted_pbs = m.list_active_playbooks_for_game("tainted_game", 5).unwrap();
+        assert!(
+            tainted_pbs.is_empty(),
+            "tainted episodic groups must never synthesize playbooks"
+        );
+
+        // Verify recall_for_deliberation surfaces Reflection lessons automatically
+        let recalled = m
+            .recall_for_deliberation("", Some("chess_game"), 6, 4)
+            .unwrap();
+        assert!(
+            recalled
+                .iter()
+                .any(|e| e.layer == MemoryLayer::Reflection && e.content.contains("Distilled lesson")),
+            "recall_for_deliberation must surface distilled Reflection lessons"
+        );
     }
 }
