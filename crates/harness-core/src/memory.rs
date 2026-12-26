@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{HarnessError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -304,10 +304,18 @@ impl PlayerMemoryStore {
     }
 
     /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` so file-backed SQLite databases leave `0 B` WAL
-    /// on disk after graceful shutdown.
+    /// on disk after graceful shutdown, failing explicitly if SQLite reports `busy != 0`.
     pub fn checkpoint_wal_truncate(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let (busy, log, checkpointed): (i64, i64, i64) = self.conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE);",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if busy != 0 {
+            return Err(HarnessError::Adapter(format!(
+                "sqlite wal_checkpoint(TRUNCATE) busy={busy} (log={log}, checkpointed={checkpointed})"
+            )));
+        }
         Ok(())
     }
 

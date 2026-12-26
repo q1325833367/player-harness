@@ -6,7 +6,6 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -53,9 +52,10 @@ pub trait TelemetrySink: Send + Sync {
 }
 
 /// Append-only NDJSON observer file sink + read-only live broadcast stream.
+/// Sequence assignment and file append share a single mutex so concurrent emitters
+/// can never flush out-of-order `seq` numbers to disk.
 pub struct JsonlTelemetrySink {
-    seq: AtomicU64,
-    file: Mutex<File>,
+    writer: Mutex<(u64, File)>,
     tx: broadcast::Sender<TelemetryRecord>,
 }
 
@@ -71,8 +71,7 @@ impl JsonlTelemetrySink {
         let file = OpenOptions::new().create(true).append(true).open(p)?;
         let (tx, _) = broadcast::channel(512);
         Ok(Arc::new(Self {
-            seq: AtomicU64::new(initial_seq),
-            file: Mutex::new(file),
+            writer: Mutex::new((initial_seq, file)),
             tx,
         }))
     }
@@ -99,21 +98,27 @@ impl JsonlTelemetrySink {
 
 impl TelemetrySink for JsonlTelemetrySink {
     fn emit(&self, player_id: &str, session_id: Option<&str>, kind: TelemetryKind, payload: Value) {
-        let rec = TelemetryRecord {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-            at: Utc::now(),
-            player_id: player_id.to_string(),
-            session_id: session_id.map(str::to_string),
-            kind,
-            payload,
+        let rec_opt = if let Ok(mut guard) = self.writer.lock() {
+            guard.0 = guard.0.saturating_add(1);
+            let rec = TelemetryRecord {
+                seq: guard.0,
+                at: Utc::now(),
+                player_id: player_id.to_string(),
+                session_id: session_id.map(str::to_string),
+                kind,
+                payload,
+            };
+            if let Ok(line) = serde_json::to_string(&rec) {
+                let _ = writeln!(guard.1, "{line}");
+                let _ = guard.1.flush();
+            }
+            Some(rec)
+        } else {
+            None
         };
-        if let Ok(line) = serde_json::to_string(&rec)
-            && let Ok(mut f) = self.file.lock()
-        {
-            let _ = writeln!(f, "{line}");
-            let _ = f.flush();
+        if let Some(rec) = rec_opt {
+            let _ = self.tx.send(rec);
         }
-        let _ = self.tx.send(rec);
     }
 
     fn subscribe_readonly(&self) -> broadcast::Receiver<TelemetryRecord> {
@@ -123,8 +128,7 @@ impl TelemetrySink for JsonlTelemetrySink {
 
 /// In-memory strictly read-only telemetry sink for tests and deterministic replay verification.
 pub struct InMemoryTelemetrySink {
-    seq: AtomicU64,
-    records: Mutex<Vec<TelemetryRecord>>,
+    state: Mutex<(u64, Vec<TelemetryRecord>)>,
     tx: broadcast::Sender<TelemetryRecord>,
 }
 
@@ -132,16 +136,15 @@ impl InMemoryTelemetrySink {
     pub fn new() -> Arc<Self> {
         let (tx, _) = broadcast::channel(512);
         Arc::new(Self {
-            seq: AtomicU64::new(0),
-            records: Mutex::new(Vec::new()),
+            state: Mutex::new((0, Vec::new())),
             tx,
         })
     }
 
     pub fn snapshot(&self) -> Vec<TelemetryRecord> {
-        self.records
+        self.state
             .lock()
-            .map(|v| v.clone())
+            .map(|g| g.1.clone())
             .unwrap_or_default()
     }
 }
@@ -150,8 +153,7 @@ impl Default for InMemoryTelemetrySink {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(512);
         Self {
-            seq: AtomicU64::new(0),
-            records: Mutex::new(Vec::new()),
+            state: Mutex::new((0, Vec::new())),
             tx,
         }
     }
@@ -159,18 +161,24 @@ impl Default for InMemoryTelemetrySink {
 
 impl TelemetrySink for InMemoryTelemetrySink {
     fn emit(&self, player_id: &str, session_id: Option<&str>, kind: TelemetryKind, payload: Value) {
-        let rec = TelemetryRecord {
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
-            at: Utc::now(),
-            player_id: player_id.to_string(),
-            session_id: session_id.map(str::to_string),
-            kind,
-            payload,
+        let rec_opt = if let Ok(mut guard) = self.state.lock() {
+            guard.0 = guard.0.saturating_add(1);
+            let rec = TelemetryRecord {
+                seq: guard.0,
+                at: Utc::now(),
+                player_id: player_id.to_string(),
+                session_id: session_id.map(str::to_string),
+                kind,
+                payload,
+            };
+            guard.1.push(rec.clone());
+            Some(rec)
+        } else {
+            None
         };
-        if let Ok(mut buf) = self.records.lock() {
-            buf.push(rec.clone());
+        if let Some(rec) = rec_opt {
+            let _ = self.tx.send(rec);
         }
-        let _ = self.tx.send(rec);
     }
 
     fn subscribe_readonly(&self) -> broadcast::Receiver<TelemetryRecord> {
@@ -232,5 +240,41 @@ mod tests {
             .collect();
         let _ = std::fs::remove_file(&path);
         assert_eq!(seqs, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn concurrent_emit_preserves_strict_seq_order_on_jsonl_and_memory_sinks() {
+        let path = std::env::temp_dir().join(format!(
+            "harness_telemetry_concurrent_{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let jsonl = JsonlTelemetrySink::open(&path).unwrap();
+        let mem = InMemoryTelemetrySink::new();
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let j = jsonl.clone();
+            let m = mem.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..40usize {
+                    let payload = json!({"thread": t, "iter": i});
+                    j.emit("p1", Some("s1"), TelemetryKind::Event, payload.clone());
+                    m.emit("p1", Some("s1"), TelemetryKind::Event, payload);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let file_seqs: Vec<u64> = content
+            .lines()
+            .filter_map(|l| serde_json::from_str::<TelemetryRecord>(l).ok())
+            .map(|r| r.seq)
+            .collect();
+        let mem_seqs: Vec<u64> = mem.snapshot().into_iter().map(|r| r.seq).collect();
+        let expected: Vec<u64> = (1..=160).collect();
+        assert_eq!(file_seqs, expected, "JSONL sink must preserve strictly monotonic seq order under concurrency");
+        assert_eq!(mem_seqs, expected, "In-memory sink must preserve strictly monotonic seq order under concurrency");
     }
 }

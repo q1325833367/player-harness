@@ -135,7 +135,6 @@ fn default_active_gameplay_scenes() -> Vec<String> {
         "playing".into(),
         "combat".into(),
         "active_match".into(),
-        "in_match_scout".into(),
         "gameplay".into(),
     ]
 }
@@ -1176,12 +1175,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = m.session.graceful_disconnect(reason).await;
         m.notif_task.abort();
     }
-    if let Ok(mem) = player.memory.lock()
-        && let Err(e) = mem.checkpoint_wal_truncate()
-    {
-        tracing::warn!(error = %e, "sqlite WAL checkpoint on shutdown failed");
-    } else {
-        tracing::info!("graceful shutdown complete; sqlite WAL checkpointed cleanly");
+    match player.memory.lock() {
+        Ok(mem) => match mem.checkpoint_wal_truncate() {
+            Ok(()) => {
+                tracing::info!("graceful shutdown complete; sqlite WAL checkpointed cleanly");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "sqlite WAL checkpoint on shutdown failed");
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "memory lock poisoned during shutdown; WAL checkpoint skipped");
+        }
     }
     Ok(())
 }

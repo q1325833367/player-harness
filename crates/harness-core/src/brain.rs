@@ -701,6 +701,9 @@ impl SlowBrainProvider for CliSubprocessSlowBrain {
         let mut child = cmd
             .spawn()
             .map_err(|e| HarnessError::Adapter(format!("spawn slow-brain cli failed: {e}")))?;
+        // RAII guard ensures cancelling `deliberate()` mid-flight (e.g. via `tokio::select!` on
+        // Ctrl+C/Ctrl+Break) kills the entire child+grandchild process tree on Windows & Unix.
+        let mut tree_guard = ProcessTreeGuard(child.id());
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -716,6 +719,7 @@ impl SlowBrainProvider for CliSubprocessSlowBrain {
             "slow-brain cli",
         )
         .await?;
+        tree_guard.disarm();
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -902,6 +906,43 @@ async fn wait_child_with_tree_timeout(
             let _ = child.wait().await;
             Err(HarnessError::Adapter(format!("{label} timed out")))
         }
+    }
+}
+
+struct ProcessTreeGuard(Option<u32>);
+
+impl ProcessTreeGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            terminate_process_tree_sync(pid);
+        }
+    }
+}
+
+fn terminate_process_tree_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-TERM", "-P", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -1696,6 +1737,73 @@ mod tests {
             assert_eq!(
                 count_str, "0",
                 "descendant process leaked after CLI timeout (marker={marker})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_subprocess_drop_cancellation_terminates_entire_process_tree() {
+        let marker = format!("HARNESS_CANCEL_GUARD_{}", uuid::Uuid::new_v4().simple());
+        #[cfg(windows)]
+        let (command, args) = (
+            "powershell".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                format!("Start-Sleep -Seconds 30 # {marker}"),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "sh".to_string(),
+            vec!["-c".to_string(), format!("sleep 30 # {marker}")],
+        );
+
+        let brain = CliSubprocessSlowBrain::new(CliSubprocessConfig {
+            command,
+            args,
+            disable_tools_args: vec![],
+            extra_env: HashMap::new(),
+            proxy_url: None,
+            max_prompt_chars: 1024,
+            timeout_ms: 30_000,
+            provider_tag: "cancel_tree_test".into(),
+        });
+        let req = SlowBrainRequest {
+            player_id: "p1".into(),
+            game_id: None,
+            trigger_reason: "cancel_test".into(),
+            trusted_context: json!({}),
+            untrusted_inputs: vec![],
+            memory_excerpts: vec![],
+            available_actions: vec![],
+            player_foundation: None,
+        };
+        // Simulate Ctrl+C cancellation dropping `deliberate()` mid-flight
+        let cancelled = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(350)) => true,
+            _ = brain.deliberate(&req) => false,
+        };
+        assert!(cancelled, "expected sleep arm to cancel deliberate()");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        #[cfg(windows)]
+        {
+            let check = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{marker}*' -and $_.ProcessId -ne $PID }}).Count"
+                    ),
+                ])
+                .output()
+                .await
+                .unwrap();
+            let count_str = String::from_utf8_lossy(&check.stdout).trim().to_string();
+            assert_eq!(
+                count_str, "0",
+                "descendant process leaked after Ctrl+C future cancellation (marker={marker})"
             );
         }
     }
