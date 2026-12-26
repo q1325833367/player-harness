@@ -133,6 +133,31 @@ pub(crate) fn is_retryable_act_error(err_msg: &str) -> bool {
         || err_msg.contains("rate limit")
 }
 
+/// Preserves session resume parameters across multi-attempt plugin reconnects so a transient
+/// failed reconnect retries with bounded exponential backoff instead of dropping into standby.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReconnectState {
+    pub resume_session_id: String,
+    pub last_acked_seq: Option<u64>,
+    pub attempts: u32,
+}
+
+impl ReconnectState {
+    pub fn new(resume_session_id: String, last_acked_seq: Option<u64>) -> Self {
+        Self {
+            resume_session_id,
+            last_acked_seq,
+            attempts: 0,
+        }
+    }
+
+    pub fn next_backoff_ms(&mut self) -> u64 {
+        let shift = self.attempts.min(4);
+        self.attempts = self.attempts.saturating_add(1);
+        500u64.saturating_mul(1u64 << shift).min(5_000)
+    }
+}
+
 /// Lightweight game-agnostic KPI accumulator attached to post-session `ReflectionContext`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionKpiAccumulator {

@@ -43,19 +43,30 @@ impl WsOgapPluginClient {
             let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
             ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ping_interval.tick().await; // consume immediate first tick
+            let mut awaiting_pong = false;
             loop {
                 tokio::select! {
                     _ = ping_interval.tick() => {
+                        if awaiting_pong {
+                            break;
+                        }
                         if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                             break;
                         }
+                        awaiting_pong = true;
                     }
-                    Some(txt) = out_rx.recv() => {
-                        if sink.send(Message::Text(txt.into())).await.is_err() {
-                            break;
+                    maybe_txt = out_rx.recv() => {
+                        match maybe_txt {
+                            Some(txt) => {
+                                if sink.send(Message::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
                         }
                     }
                     incoming = stream.next() => {
+                        awaiting_pong = false;
                         match incoming {
                             Some(Ok(Message::Text(txt))) => {
                                 match JsonRpcMessage::parse_str(&txt) {
@@ -117,10 +128,22 @@ impl WsOgapPluginClient {
             ));
         }
 
-        let resp = tokio::time::timeout(self.timeout, rx)
-            .await
-            .map_err(|_| JsonRpcError::new(ERR_INTERNAL_ERROR, format!("rpc timeout: {method}")))?
-            .map_err(|_| JsonRpcError::new(ERR_SESSION_EXPIRED, "plugin disconnected"))?;
+        let resp = match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => {
+                return Err(JsonRpcError::new(
+                    ERR_SESSION_EXPIRED,
+                    "plugin disconnected",
+                ));
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(JsonRpcError::new(
+                    ERR_INTERNAL_ERROR,
+                    format!("rpc timeout: {method}"),
+                ));
+            }
+        };
 
         if let Some(err) = resp.error {
             return Err(err);

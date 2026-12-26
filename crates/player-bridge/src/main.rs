@@ -29,7 +29,7 @@ use harness_core::{
     TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
-    BridgeSignals, SessionKpiAccumulator, build_deliberation_query_hint,
+    BridgeSignals, ReconnectState, SessionKpiAccumulator, build_deliberation_query_hint,
     canonicalize_meta_for_stall_guard, compute_settle_budget_ms, is_retryable_act_error,
 };
 use serde::Deserialize;
@@ -401,6 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
     let mut observe_err_streak: u32 = 0;
+    let mut pending_reconnect: Option<ReconnectState> = None;
     let mut reflected_in_terminal_scene = false;
     let consolidating = Arc::new(AtomicBool::new(false));
     loop {
@@ -414,14 +415,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let _ = player.poll_due_commitments(Utc::now()).await;
 
-        // Snapshot event generation BEFORE `observe()` so events arriving mid-deliberation or
-        // during settle are NEVER swallowed by an `idle_ms` sleep.
+        // SSoT reconnect retry path: if an active plugin session disconnected, retry with
+        // bounded exponential backoff using saved `resume_session_id` + `last_acked_seq`
+        // instead of ever falling into 60s out-of-game standby on the first failed attempt.
+        if mounted.is_none()
+            && let (Some(entry), Some(rc)) = (mounted_entry.as_ref(), pending_reconnect.as_mut())
+        {
+            match mount_cartridge_entry(
+                entry,
+                player.clone(),
+                decision_brain.clone(),
+                auth_template.clone(),
+                cfg.risk_governor.clone(),
+                signals.clone(),
+                Some(rc.resume_session_id.clone()),
+                rc.last_acked_seq,
+            )
+            .await
+            {
+                Ok(reconnected) => {
+                    session_kpi.reconnects += 1;
+                    observe_err_streak = 0;
+                    pending_reconnect = None;
+                    tracing::info!(
+                        session_id = %reconnected.session.session_id,
+                        "reconnected to OGAP plugin with session resume"
+                    );
+                    mounted = Some(reconnected);
+                }
+                Err(re) => {
+                    let backoff_ms = rc.next_backoff_ms();
+                    tracing::warn!(
+                        attempt = rc.attempts,
+                        backoff_ms,
+                        error = %re,
+                        "plugin auto-reconnect attempt failed; retrying with backoff"
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
+                }
+            }
+        }
+
+        // Snapshot event generations BEFORE `observe()` so events arriving mid-deliberation or
+        // during settle are NEVER swallowed by settle waits or `idle_ms` sleeps.
         let tick_obs_event_gen = signals.event_gen.load(Ordering::Acquire);
+        let tick_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
         let mut action_sig = String::new();
         let mut did_productive_action = false;
         let mut in_terminal_scene = false;
         let mut pending_control: Option<SessionControlCommand> = None;
-        let mut needs_reconnect = false;
 
         if let Some(ref current) = mounted {
             let obs = match current
@@ -446,48 +489,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         error = %e.message,
                         "observe failed transiently; backing off instead of terminating"
                     );
-                    if e.code == ERR_SESSION_EXPIRED || observe_err_streak >= 3 {
-                        needs_reconnect = true;
-                    }
+                    let needs_reconnect = e.code == ERR_SESSION_EXPIRED || observe_err_streak >= 3;
                     let backoff_ms = 500u64
                         .saturating_mul(1u64 << observe_err_streak.saturating_sub(1).min(4))
                         .min(5_000);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                    if needs_reconnect
-                        && let Some(ref entry) = mounted_entry
-                    {
+                    if needs_reconnect && mounted_entry.is_some() {
                         let prev_sid = current.session.session_id.clone();
                         let last_seq = signals.last_event_seq.load(Ordering::Acquire);
                         let resume_seq = (last_seq > 0).then_some(last_seq);
                         if let Some(old) = mounted.take() {
                             old.notif_task.abort();
                         }
-                        match mount_cartridge_entry(
-                            entry,
-                            player.clone(),
-                            decision_brain.clone(),
-                            auth_template.clone(),
-                            cfg.risk_governor.clone(),
-                            signals.clone(),
-                            Some(prev_sid),
-                            resume_seq,
-                        )
-                        .await
-                        {
-                            Ok(reconnected) => {
-                                session_kpi.reconnects += 1;
-                                observe_err_streak = 0;
-                                tracing::info!(
-                                    session_id = %reconnected.session.session_id,
-                                    "reconnected to OGAP plugin with session resume"
-                                );
-                                mounted = Some(reconnected);
-                            }
-                            Err(re) => {
-                                tracing::warn!(error = %re, "plugin auto-reconnect attempt failed; will retry");
-                            }
-                        }
+                        pending_reconnect = Some(ReconnectState::new(prev_sid, resume_seq));
                     }
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
             };
@@ -516,8 +531,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
             if in_terminal_scene {
                 current.session.set_active_stance(None).await;
-            } else {
+            } else if reflected_in_terminal_scene {
+                // Transitioned out of a reflected terminal scene into a fresh match/lobby:
+                // reset per-match KPIs so the next match's reflection starts clean.
                 reflected_in_terminal_scene = false;
+                session_kpi.reset_for_next_session();
             }
 
             let current_stance = current.session.active_stance().await;
@@ -626,7 +644,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let delib_started = Instant::now();
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
-            let mut pre_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
             match slow_brain.deliberate(&req).await {
                 Ok(resp) => {
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
@@ -676,7 +693,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &resp,
                         prompt_tainted,
                     );
-                    pre_high_event_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
                     for act in resp.proposed_actions {
                         action_sig.push_str(&act.action_name);
                         action_sig.push(';');
@@ -754,7 +770,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let settle_deadline =
                     tokio::time::Instant::now() + Duration::from_millis(budget_ms);
                 while !signals.all_handles_settled(&accepted_handles) {
-                    if signals.high_urgency_event_gen.load(Ordering::Acquire) != pre_high_event_gen
+                    if signals.high_urgency_event_gen.load(Ordering::Acquire) != tick_high_event_gen
                     {
                         tracing::info!("breaking action settle early on High-urgency OGAP event");
                         break;
@@ -768,7 +784,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     notified.as_mut().enable();
                     if signals.all_handles_settled(&accepted_handles)
                         || signals.high_urgency_event_gen.load(Ordering::Acquire)
-                            != pre_high_event_gen
+                            != tick_high_event_gen
                     {
                         break;
                     }
@@ -870,6 +886,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
                         mounted_entry = None;
+                        pending_reconnect = None;
                         last_loop_sig.clear();
                         repeat_count = 0;
                         reflected_in_terminal_scene = false;
@@ -911,6 +928,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                         mounted = Some(next);
                                         mounted_entry = Some(entry);
+                                        pending_reconnect = None;
                                         last_loop_sig.clear();
                                         repeat_count = 0;
                                         reflected_in_terminal_scene = false;
@@ -1575,5 +1593,15 @@ mod tests {
         assert_eq!(rc.session_kpi.as_ref().unwrap()["actions_completed"], 7);
         kpi.reset_for_next_session();
         assert_eq!(kpi.ticks, 0);
+
+        let mut rc_state = ReconnectState::new("sess_prev".into(), Some(42));
+        assert_eq!(rc_state.next_backoff_ms(), 500);
+        assert_eq!(rc_state.next_backoff_ms(), 1000);
+        assert_eq!(rc_state.next_backoff_ms(), 2000);
+        assert_eq!(rc_state.next_backoff_ms(), 4000);
+        assert_eq!(rc_state.next_backoff_ms(), 5000);
+        assert_eq!(rc_state.next_backoff_ms(), 5000);
+        assert_eq!(rc_state.resume_session_id, "sess_prev");
+        assert_eq!(rc_state.last_acked_seq, Some(42));
     }
 }

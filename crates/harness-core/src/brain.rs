@@ -1078,7 +1078,9 @@ fn parse_slow_brain_json(raw: &str, provider_tag: &str) -> Result<SlowBrainRespo
             "slow-brain ({provider_tag}) returned empty output"
         )));
     }
-    let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}')) {
+    let json_slice = if let (Some(s), Some(e)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && s <= e
+    {
         &trimmed[s..=e]
     } else {
         return Err(HarnessError::Adapter(format!(
@@ -1592,9 +1594,10 @@ mod tests {
         assert!(parsed_clr.active_stance.is_none());
         assert!(parsed_clr.clear_active_stance);
 
-        // Malformed / non-JSON output MUST return explicit Err (never silent Ok!)
+        // Malformed / non-JSON / inverted-brace output MUST return explicit Err (never panic or silent Ok!)
         assert!(parse_slow_brain_json("not valid json at all", "test").is_err());
         assert!(parse_slow_brain_json("{broken json", "test").is_err());
+        assert!(parse_slow_brain_json("} inverted braces {", "test").is_err());
         assert!(parse_slow_brain_json("   ", "test").is_err());
     }
 

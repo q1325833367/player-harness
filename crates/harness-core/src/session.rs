@@ -723,8 +723,12 @@ impl SessionRuntime {
                             "usage": resp.usage,
                         }),
                     );
-                    if !prompt_tainted && resp.active_stance.is_some() {
-                        self.set_active_stance(resp.active_stance).await;
+                    if !prompt_tainted {
+                        if resp.clear_active_stance {
+                            self.set_active_stance(None).await;
+                        } else if resp.active_stance.is_some() {
+                            self.set_active_stance(resp.active_stance).await;
+                        }
                     }
                     if (!resp.memory_writes.is_empty() || !resp.playbook_writes.is_empty())
                         && let Ok(mem) = self.player.memory.lock()

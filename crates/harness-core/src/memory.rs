@@ -447,14 +447,25 @@ impl PlayerMemoryStore {
         active_game_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        self.recall_memories_scoped_by_layer(query, active_game_id, None, limit)
+    }
+
+    fn recall_memories_scoped_by_layer(
+        &self,
+        query: &str,
+        active_game_id: Option<&str>,
+        layer_filter: Option<MemoryLayer>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
         let trimmed = query.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
         let game_scope = active_game_id
             .map(|g| format!("game:{g}"))
             .unwrap_or_else(|| "global".to_string());
+        let layer_s = layer_filter.map(|l| l.as_str().to_string());
 
         let mut out = Vec::new();
         let tokens: Vec<&str> = trimmed
@@ -479,12 +490,13 @@ impl PlayerMemoryStore {
                 JOIN memories_fts f ON f.rowid = m.id
                 WHERE memories_fts MATCH ?1
                   AND (m.scope = 'global' OR m.scope = ?2)
+                  AND (?3 IS NULL OR m.layer = ?3)
                 ORDER BY m.importance DESC, m.id DESC
-                LIMIT ?3
+                LIMIT ?4
                 "#,
             )?;
             let rows = stmt.query_map(
-                params![fts_query, game_scope, limit as i64],
+                params![fts_query, game_scope, layer_s, limit as i64],
                 Self::map_memory_row,
             )?;
             for row in rows {
@@ -498,14 +510,15 @@ impl PlayerMemoryStore {
                 FROM memories
                 WHERE (content LIKE ?1 OR entities LIKE ?1)
                   AND (scope = 'global' OR scope = ?2)
+                  AND (?3 IS NULL OR layer = ?3)
                 ORDER BY importance DESC, id DESC
-                LIMIT ?3
+                LIMIT ?4
                 "#,
             )?;
             for tok in &tokens {
                 let pat = format!("%{tok}%");
                 let rows = stmt.query_map(
-                    params![pat, game_scope, limit as i64],
+                    params![pat, game_scope, layer_s, limit as i64],
                     Self::map_memory_row,
                 )?;
                 for row in rows {
@@ -604,7 +617,7 @@ impl PlayerMemoryStore {
         Ok(out)
     }
 
-    /// Lists recent non-semantic memories scoped to `global` + optional `active_game_id`.
+    /// Lists recent memories across all layers scoped to `global` + optional `active_game_id`.
     pub fn list_recent_memories_scoped(
         &self,
         active_game_id: Option<&str>,
@@ -621,6 +634,37 @@ impl PlayerMemoryStore {
             SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
             FROM memories
             WHERE scope = 'global' OR scope = ?1
+            ORDER BY id DESC
+            LIMIT ?2
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists recent `Episodic` memories scoped to `global` + optional `active_game_id` so newly
+    /// inserted `Semantic` chunks with higher IDs never starve recent episodic context.
+    pub fn list_recent_episodic_memories_scoped(
+        &self,
+        active_game_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let game_scope = active_game_id
+            .map(|g| format!("game:{g}"))
+            .unwrap_or_else(|| "global".to_string());
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
+            FROM memories
+            WHERE layer = 'episodic'
+              AND (scope = 'global' OR scope = ?1)
             ORDER BY id DESC
             LIMIT ?2
             "#,
@@ -704,13 +748,30 @@ impl PlayerMemoryStore {
             }
         }
 
+        // Query strictly within `MemoryLayer::Episodic` for the `recent_limit` slot so higher-
+        // importance or newer-ID `Semantic` / `Reflection` rows already included above can NEVER
+        // consume the episodic quota and leave 0 episodic memories.
         let mut dynamic = if !query.trim().is_empty() {
-            self.recall_memories_scoped(query, active_game_id, recent_limit)?
+            self.recall_memories_scoped_by_layer(
+                query,
+                active_game_id,
+                Some(MemoryLayer::Episodic),
+                recent_limit,
+            )?
         } else {
             Vec::new()
         };
-        if dynamic.is_empty() {
-            dynamic = self.list_recent_memories_scoped(active_game_id, recent_limit)?;
+        if dynamic.len() < recent_limit {
+            let mut ep_seen: std::collections::HashSet<i64> =
+                dynamic.iter().map(|m| m.id).collect();
+            for m in self.list_recent_episodic_memories_scoped(active_game_id, recent_limit)? {
+                if ep_seen.insert(m.id) {
+                    dynamic.push(m);
+                    if dynamic.len() >= recent_limit {
+                        break;
+                    }
+                }
+            }
         }
         for m in dynamic {
             if seen.insert(m.id) {
@@ -1404,7 +1465,20 @@ mod tests {
     #[test]
     fn wave1_layered_recall_never_starves_reflection_dedup_and_fts_delete_update_triggers() {
         let store = PlayerMemoryStore::open_in_memory().unwrap();
-        // Seed 20 distinct Semantic knowledge chunks (simulating synced guides)
+        // Seed older Episodic rows BEFORE Semantic chunks (reproduces real DB where synced
+        // knowledge chunks have both higher importance 0.95 AND higher row IDs than episodic rows!)
+        let ep_id = store
+            .save_memory_scoped(
+                MemoryScope::Game("game_z".into()),
+                "game_z",
+                MemoryLayer::Episodic,
+                Provenance::SelfObservation,
+                "post_match",
+                "Previous session finished 2nd place in late endgame",
+                0.60,
+            )
+            .unwrap();
+        // Seed 20 distinct Semantic knowledge chunks (simulating synced guides with newer IDs)
         for i in 0..20 {
             store
                 .save_memory_scoped(
@@ -1413,7 +1487,7 @@ mod tests {
                     MemoryLayer::Semantic,
                     Provenance::SelfObservation,
                     "guide",
-                    &format!("[Knowledge:guide #{i}] core rule detail {i}"),
+                    &format!("[Knowledge:guide #{i}] core rule detail late phase {i}"),
                     0.95,
                 )
                 .unwrap();
@@ -1427,17 +1501,23 @@ mod tests {
                 Provenance::SelfReflection,
                 "post_match",
                 "[Reflection] Prioritize economy conversion during late phase transitions",
-                0.85,
+                0.75,
             )
             .unwrap();
 
-        let recalled = store
-            .recall_for_deliberation_layered("late phase", Some("game_z"), 32, 4, 4)
-            .unwrap();
-        assert!(
-            recalled.iter().any(|m| m.id == refl_id && m.layer == MemoryLayer::Reflection),
-            "Reflection lesson must never be starved by Semantic knowledge chunks"
-        );
+        for q in ["late phase", "", "nonmatching_token_xyz"] {
+            let recalled = store
+                .recall_for_deliberation_layered(q, Some("game_z"), 32, 4, 4)
+                .unwrap();
+            assert!(
+                recalled.iter().any(|m| m.id == refl_id && m.layer == MemoryLayer::Reflection),
+                "query={q:?}: Reflection lesson must never be starved by Semantic knowledge chunks"
+            );
+            assert!(
+                recalled.iter().any(|m| m.id == ep_id && m.layer == MemoryLayer::Episodic),
+                "query={q:?}: Episodic memory must never be starved by higher-ID/importance Semantic rows"
+            );
+        }
 
         // Normalize-dedup preserves strictest provenance (ExternalUntrusted dominates!)
         let id1 = store
