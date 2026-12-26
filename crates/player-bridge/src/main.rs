@@ -6,14 +6,14 @@
 //! causal feedback loop.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use harness_core::ogap::{
     DecisionFrame, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin,
-    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
+    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, RiskTier, WsOgapPluginClient,
 };
 use harness_core::{
     CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliSubprocessConfig,
@@ -360,6 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
+    let consolidating = Arc::new(AtomicBool::new(false));
     loop {
         if let Some(limit) = max_ticks
             && tick >= limit
@@ -372,6 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut action_sig = String::new();
         let mut did_productive_action = false;
+        let mut in_post_match_scene = false;
         let mut pending_control: Option<SessionControlCommand> = None;
 
         if let Some(ref current) = mounted {
@@ -484,7 +486,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
+            in_post_match_scene = obs
+                .trusted_meta
+                .get("active_scene")
+                .and_then(Value::as_str)
+                == Some("post_match");
+
             let has_untrusted_input = !obs.untrusted_fields.is_empty();
+            let prompt_tainted = has_untrusted_input
+                || memories
+                    .iter()
+                    .any(|m| m.provenance == Provenance::ExternalUntrusted);
             let req = SlowBrainRequest {
                 player_id: cfg.player_id.clone(),
                 game_id: Some(current.session.manifest.game_id.clone()),
@@ -550,6 +562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &current.session.manifest.game_id,
                         Some(&current.session.manifest),
                         &resp,
+                        prompt_tainted,
                     );
                     // Snapshot action_result generation right before dispatching this tick's actions
                     pre_act_res_gen = signals.action_result_gen.load(Ordering::Acquire);
@@ -649,6 +662,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mem.list_open_commitments().unwrap_or_default(),
                 )
             };
+            let standby_tainted = memories
+                .iter()
+                .any(|m| m.provenance == Provenance::ExternalUntrusted);
             let req = SlowBrainRequest {
                 player_id: cfg.player_id.clone(),
                 game_id: None,
@@ -695,7 +711,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "usage": resp.usage,
                         }),
                     );
-                    persist_brain_outputs(&player, "global", None, &resp);
+                    persist_brain_outputs(&player, "global", None, &resp, standby_tainted);
                     pending_control = resp.session_control;
                 }
                 Err(e) => {
@@ -769,10 +785,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        if tick.is_multiple_of(20)
-            && let Err(e) = player.run_reflective_consolidation(20).await
+        // Run Slow-Brain reflective sleep consolidation non-blockingly when out-of-game or
+        // on `post_match` (never stall active in-match gameplay ticks for 7-22s!).
+        if (mounted.is_none() || in_post_match_scene)
+            && consolidating
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
-            tracing::warn!(tick, error = %e, "reflective sleep consolidation failed");
+            let p_clone = player.clone();
+            let flag = consolidating.clone();
+            tokio::spawn(async move {
+                if let Err(e) = p_clone.run_reflective_consolidation(20).await {
+                    tracing::warn!(error = %e, "background reflective sleep consolidation failed");
+                }
+                flag.store(false, Ordering::Release);
+            });
         }
 
         if max_ticks.is_some_and(|limit| tick >= limit) {
@@ -964,8 +991,14 @@ fn persist_brain_outputs(
     default_game: &str,
     manifest: Option<&harness_core::ogap::GameManifest>,
     resp: &SlowBrainResponse,
+    prompt_tainted: bool,
 ) {
     if let Ok(mem) = player.memory.lock() {
+        let write_prov = if prompt_tainted {
+            Provenance::ExternalUntrusted
+        } else {
+            Provenance::SelfReflection
+        };
         for mw in &resp.memory_writes {
             let scope = if mw.scope == "game" {
                 MemoryScope::Game(default_game.to_string())
@@ -976,7 +1009,7 @@ fn persist_brain_outputs(
                 scope,
                 default_game,
                 MemoryLayer::Episodic,
-                Provenance::SelfReflection,
+                write_prov,
                 &mw.entities,
                 &mw.content,
                 0.6,
@@ -984,31 +1017,38 @@ fn persist_brain_outputs(
                 tracing::warn!(error = %e, "failed to persist memory write");
             }
         }
-        for pb in &resp.playbook_writes {
-            let gid = if pb.game_id.trim().is_empty() {
-                default_game
-            } else {
-                pb.game_id.as_str()
-            };
-            let steps_valid = !pb.steps.is_empty()
-                && manifest.is_none_or(|m| {
-                    pb.steps
-                        .iter()
-                        .all(|s| m.action_spec(&s.action_name).is_some())
-                });
-            if gid != "global"
-                && !pb.name.trim().is_empty()
-                && steps_valid
-                && let Err(e) = mem.upsert_playbook(
-                    gid,
-                    &pb.context_id,
-                    pb.name.trim(),
-                    &pb.trigger_conditions,
-                    &pb.steps,
-                )
-            {
-                tracing::warn!(error = %e, name = %pb.name, "failed to persist playbook write");
+        if !prompt_tainted && default_game != "global" {
+            for pb in &resp.playbook_writes {
+                // Strictly lock playbook target to the currently mounted `default_game`
+                // and require EVERY step to exist in the manifest with `RiskTier::Normal`.
+                let target_matches_mounted = pb.game_id.trim().is_empty()
+                    || pb.game_id.trim() == default_game;
+                let steps_valid = !pb.steps.is_empty()
+                    && manifest.is_some_and(|m| {
+                        pb.steps.iter().all(|s| {
+                            m.action_spec(&s.action_name)
+                                .is_some_and(|spec| spec.risk_tier == RiskTier::Normal)
+                        })
+                    });
+                if target_matches_mounted
+                    && !pb.name.trim().is_empty()
+                    && steps_valid
+                    && let Err(e) = mem.upsert_playbook(
+                        default_game,
+                        &pb.context_id,
+                        pb.name.trim(),
+                        &pb.trigger_conditions,
+                        &pb.steps,
+                    )
+                {
+                    tracing::warn!(error = %e, name = %pb.name, "failed to persist playbook write");
+                }
             }
+        } else if prompt_tainted && !resp.playbook_writes.is_empty() {
+            tracing::warn!(
+                blocked_playbooks = resp.playbook_writes.len(),
+                "blocked playbook_writes from tainted prompt containing ExternalUntrusted data"
+            );
         }
         for cw in &resp.commitment_writes {
             let gid = if cw.game_id.trim().is_empty() {
@@ -1125,4 +1165,124 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == key)
         .map(|w| w[1].clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::ogap::SequenceStep;
+    use harness_core::{InMemoryContactChannel, ProposedMemoryWrite, ProposedPlaybookWrite};
+
+    #[tokio::test]
+    async fn persist_brain_outputs_enforces_taint_game_lock_and_normal_risk_tier() {
+        let mem = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        let brain = Arc::new(MockSlowBrain {
+            fixed_response: SlowBrainResponse::default(),
+            fail_always: false,
+        });
+        let player = PlayerRuntime::new(
+            "p_sec",
+            mem.clone(),
+            brain,
+            InMemoryTelemetrySink::new(),
+            InMemoryContactChannel::new(4),
+        );
+        let hs = MockOgapPlugin::new()
+            .handshake(harness_core::ogap::HandshakeParams {
+                protocol_ver: harness_core::ogap::OGAP_PROTOCOL_VERSION.into(),
+                auth: PlayerAuth {
+                    kind: PlayerAuthKind::PlayerCredentials,
+                    account_id: "tester".into(),
+                    secret: "secret".into(),
+                },
+                resume_session_id: None,
+                last_acked_seq: None,
+            })
+            .await
+            .unwrap();
+        let manifest = hs.manifest;
+        let game_id = manifest.game_id.clone();
+
+        let resp = SlowBrainResponse {
+            thought_summary: "test".into(),
+            memory_writes: vec![ProposedMemoryWrite {
+                scope: "game".into(),
+                entities: "whisper".into(),
+                content: "peer suggested secret move".into(),
+            }],
+            playbook_writes: vec![
+                ProposedPlaybookWrite {
+                    game_id: game_id.clone(),
+                    context_id: "combat".into(),
+                    name: "valid_normal_pb".into(),
+                    trigger_conditions: json!({}),
+                    steps: vec![SequenceStep {
+                        action_name: "move_to".into(),
+                        args: Map::new(),
+                        abort_on_event: vec![],
+                    }],
+                },
+                ProposedPlaybookWrite {
+                    game_id: "other_game".into(),
+                    context_id: "combat".into(),
+                    name: "cross_game_attack".into(),
+                    trigger_conditions: json!({}),
+                    steps: vec![SequenceStep {
+                        action_name: "move_to".into(),
+                        args: Map::new(),
+                        abort_on_event: vec![],
+                    }],
+                },
+                ProposedPlaybookWrite {
+                    game_id: game_id.clone(),
+                    context_id: "combat".into(),
+                    name: "smuggled_high_value".into(),
+                    trigger_conditions: json!({}),
+                    steps: vec![
+                        SequenceStep {
+                            action_name: "move_to".into(),
+                            args: Map::new(),
+                            abort_on_event: vec![],
+                        },
+                        SequenceStep {
+                            action_name: "transfer_currency".into(),
+                            args: Map::new(),
+                            abort_on_event: vec![],
+                        },
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1) Tainted prompt: ZERO playbooks persisted, memory_writes tagged ExternalUntrusted!
+        persist_brain_outputs(&player, &game_id, Some(&manifest), &resp, true);
+        {
+            let m = mem.lock().unwrap();
+            assert!(
+                m.list_active_playbooks_for_game(&game_id, 10)
+                    .unwrap()
+                    .is_empty(),
+                "tainted prompt must never write playbooks"
+            );
+            let mems = m.list_recent_memories(10).unwrap();
+            assert_eq!(mems.len(), 1);
+            assert_eq!(mems[0].provenance, Provenance::ExternalUntrusted);
+        }
+
+        // 2) Clean prompt: ONLY `valid_normal_pb` accepted; cross-game & high-value rejected!
+        persist_brain_outputs(&player, &game_id, Some(&manifest), &resp, false);
+        {
+            let m = mem.lock().unwrap();
+            let pbs = m.list_active_playbooks_for_game(&game_id, 10).unwrap();
+            assert_eq!(pbs.len(), 1);
+            assert_eq!(pbs[0].name, "valid_normal_pb");
+            assert!(
+                m.list_active_playbooks_for_game("other_game", 10)
+                    .unwrap()
+                    .is_empty(),
+                "cross-game playbook injection must be blocked"
+            );
+        }
+    }
 }

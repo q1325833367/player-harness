@@ -451,17 +451,24 @@ impl PlayerRuntime {
                     max_imp.max(0.75),
                 )?;
                 let mut pb_saved = 0usize;
-                if merged_prov != Provenance::ExternalUntrusted {
+                let allow_playbook_scope = merged_prov != Provenance::ExternalUntrusted
+                    && scope != MemoryScope::Global
+                    && !game_id.trim().is_empty()
+                    && game_id != "global";
+                if allow_playbook_scope {
                     for pb in &synthesized_playbooks {
-                        let gid = if pb.game_id.trim().is_empty() {
-                            game_id.as_str()
-                        } else {
-                            pb.game_id.as_str()
-                        };
-                        if !gid.is_empty() && !pb.name.trim().is_empty() && !pb.steps.is_empty()
+                        // Lock playbook strictly to the consolidated group's own `game_id`
+                        // (reject any cross-game or "global" target).
+                        let target_matches_group = pb.game_id.trim().is_empty()
+                            || pb.game_id.trim() == game_id.as_str();
+                        let steps_valid = !pb.steps.is_empty()
+                            && pb.steps.iter().all(|s| !s.action_name.trim().is_empty());
+                        if target_matches_group
+                            && !pb.name.trim().is_empty()
+                            && steps_valid
                             && mem
                                 .upsert_playbook(
-                                    gid,
+                                    &game_id,
                                     &pb.context_id,
                                     pb.name.trim(),
                                     &pb.trigger_conditions,
@@ -681,17 +688,30 @@ mod tests {
         let brain = Arc::new(MockSlowBrain {
             fixed_response: SlowBrainResponse {
                 thought_summary: "Distilled lesson: stabilize board when HP drops low".into(),
-                playbook_writes: vec![ProposedPlaybookWrite {
-                    game_id: "chess_game".into(),
-                    context_id: "general".into(),
-                    name: "low_hp_stabilize".into(),
-                    trigger_conditions: json!({"hp_lt": 30}),
-                    steps: vec![SequenceStep {
-                        action_name: "roll_and_buy".into(),
-                        args: serde_json::Map::new(),
-                        abort_on_event: vec![],
-                    }],
-                }],
+                playbook_writes: vec![
+                    ProposedPlaybookWrite {
+                        game_id: "chess_game".into(),
+                        context_id: "general".into(),
+                        name: "low_hp_stabilize".into(),
+                        trigger_conditions: json!({"hp_lt": 30}),
+                        steps: vec![SequenceStep {
+                            action_name: "roll_and_buy".into(),
+                            args: serde_json::Map::new(),
+                            abort_on_event: vec![],
+                        }],
+                    },
+                    ProposedPlaybookWrite {
+                        game_id: "other_game".into(),
+                        context_id: "general".into(),
+                        name: "cross_game_injected".into(),
+                        trigger_conditions: json!({}),
+                        steps: vec![SequenceStep {
+                            action_name: "move_to".into(),
+                            args: serde_json::Map::new(),
+                            abort_on_event: vec![],
+                        }],
+                    },
+                ],
                 provider_tag: "mock_reflect".into(),
                 ..Default::default()
             },

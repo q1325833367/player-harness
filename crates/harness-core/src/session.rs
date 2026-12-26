@@ -676,6 +676,10 @@ impl SessionRuntime {
             };
             let has_untrusted = !untrusted.is_empty();
             let esc_started = std::time::Instant::now();
+            let prompt_tainted = has_untrusted
+                || recalled_memories
+                    .iter()
+                    .any(|m| m.provenance == crate::memory::Provenance::ExternalUntrusted);
             match self
                 .player
                 .slow_brain
@@ -710,9 +714,14 @@ impl SessionRuntime {
                     if resp.active_stance.is_some() {
                         self.set_active_stance(resp.active_stance).await;
                     }
-                    if !resp.memory_writes.is_empty()
+                    if (!resp.memory_writes.is_empty() || !resp.playbook_writes.is_empty())
                         && let Ok(mem) = self.player.memory.lock()
                     {
+                        let write_prov = if prompt_tainted {
+                            crate::memory::Provenance::ExternalUntrusted
+                        } else {
+                            crate::memory::Provenance::SelfReflection
+                        };
                         for mw in &resp.memory_writes {
                             let scope = if mw.scope == "game" {
                                 crate::memory::MemoryScope::Game(self.manifest.game_id.clone())
@@ -723,11 +732,37 @@ impl SessionRuntime {
                                 scope,
                                 &self.manifest.game_id,
                                 crate::memory::MemoryLayer::Episodic,
-                                crate::memory::Provenance::SelfReflection,
+                                write_prov,
                                 &mw.entities,
                                 &mw.content,
                                 0.6,
                             );
+                        }
+                        if !prompt_tainted {
+                            let cur_gid = self.manifest.game_id.as_str();
+                            for pb in &resp.playbook_writes {
+                                let target_ok = pb.game_id.trim().is_empty()
+                                    || pb.game_id.trim() == cur_gid;
+                                let steps_ok = !pb.steps.is_empty()
+                                    && pb.steps.iter().all(|s| {
+                                        self.manifest
+                                            .action_spec(&s.action_name)
+                                            .is_some_and(|sp| sp.risk_tier == RiskTier::Normal)
+                                    });
+                                if cur_gid != "global"
+                                    && target_ok
+                                    && !pb.name.trim().is_empty()
+                                    && steps_ok
+                                {
+                                    let _ = mem.upsert_playbook(
+                                        cur_gid,
+                                        &pb.context_id,
+                                        pb.name.trim(),
+                                        &pb.trigger_conditions,
+                                        &pb.steps,
+                                    );
+                                }
+                            }
                         }
                     }
                     for act in resp.proposed_actions {
@@ -779,10 +814,22 @@ impl SessionRuntime {
             ))
         })?;
 
-        // Enforce risk governor (fast brain may NEVER invoke high_value / irreversible)
+        // Enforce risk governor across chosen action AND every step of any multi-step playbook
+        // (fast brain may NEVER invoke high_value / irreversible in steps[0] OR steps[1..]).
         {
             let mut st = self.state.lock().await;
             self.enforce_risk_locked(&mut st, spec, true, false)?;
+            if let Some(ref seq) = chosen.sequence_steps {
+                for step in seq {
+                    let step_spec = self.manifest.action_spec(&step.action_name).ok_or_else(|| {
+                        HarnessError::ParityViolation(format!(
+                            "playbook step action `{}` not declared in manifest",
+                            step.action_name
+                        ))
+                    })?;
+                    self.enforce_risk_locked(&mut st, step_spec, true, false)?;
+                }
+            }
         }
 
         let trace_id = format!("fast_{}", Uuid::new_v4().simple());
@@ -1351,5 +1398,68 @@ mod tests {
         let f2 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
         let out2 = session.handle_decision_frame(f2).await.unwrap();
         assert_eq!(out2, DecisionHandlingOutcome::DeferredBySlowOverride);
+    }
+
+    #[tokio::test]
+    async fn fast_brain_rejects_multi_step_playbook_smuggling_high_value_in_later_step() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let decision_brain = Arc::new(crate::brain::RuleMockDecisionBrain {
+            preferred_candidate: None,
+            confidence: 0.95,
+            simulated_delay_ms: 0,
+        });
+        let session = SessionRuntime::connect(
+            player.clone(),
+            plugin.clone(),
+            decision_brain,
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+        let game_id = session.manifest.game_id.clone();
+        let frame = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let pb_id = {
+            let mem = player.memory.lock().unwrap();
+            mem.upsert_playbook(
+                &game_id,
+                &frame.context_id,
+                "smuggled_step2",
+                &json!({}),
+                &[
+                    SequenceStep {
+                        action_name: "move_to".into(),
+                        args: Map::new(),
+                        abort_on_event: vec![],
+                    },
+                    SequenceStep {
+                        action_name: "transfer_currency".into(),
+                        args: Map::new(),
+                        abort_on_event: vec![],
+                    },
+                ],
+            )
+            .unwrap()
+        };
+        let decision_brain_pick = Arc::new(crate::brain::RuleMockDecisionBrain {
+            preferred_candidate: Some(format!("playbook:{pb_id}")),
+            confidence: 0.95,
+            simulated_delay_ms: 0,
+        });
+        let session_pick = SessionRuntime::connect(
+            player,
+            plugin.clone(),
+            decision_brain_pick,
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+        let err = session_pick.handle_decision_frame(frame).await.unwrap_err();
+        assert!(
+            err.to_string().contains("fast brain forbidden"),
+            "later HighValue step in playbook must be blocked, got: {err}"
+        );
     }
 }
