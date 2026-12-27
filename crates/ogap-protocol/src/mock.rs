@@ -225,6 +225,8 @@ impl MockOgapPlugin {
             trusted_preconditions: pre,
             untrusted_fields: None,
             available_atomic_actions: vec!["move_to".into(), "channel_cast".into()],
+            action_candidates: Vec::new(),
+            image_ref: None,
         };
         st.decision_frames
             .insert(frame.frame_id.clone(), frame.clone());
@@ -600,13 +602,17 @@ impl OgapPlugin for MockOgapPlugin {
             ));
         }
 
-        if !frame.available_atomic_actions.contains(&params.chosen_action)
-            && params.chosen_action != "escalate_unknown"
-        {
+        let action_allowed = frame.available_atomic_actions.contains(&params.chosen_action)
+            || frame
+                .action_candidates
+                .iter()
+                .any(|c| c.action_name == params.chosen_action)
+            || params.chosen_action == "escalate_unknown";
+        if !action_allowed {
             return Err(JsonRpcError::new(
                 ERR_FORBIDDEN_OPCODE,
                 format!(
-                    "chosen_action {} not in available_atomic_actions",
+                    "chosen_action {} not in available_atomic_actions or action_candidates",
                     params.chosen_action
                 ),
             ));
@@ -617,7 +623,7 @@ impl OgapPlugin for MockOgapPlugin {
                 session_id: params.session_id,
                 trace_id: params.trace_id,
                 action_name: params.chosen_action,
-                args: Map::new(),
+                args: params.args.unwrap_or_default(),
                 expected_state_version: Some(params.expected_state_version),
                 sequence_steps: params.sequence_steps,
             })

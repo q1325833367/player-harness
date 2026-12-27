@@ -78,6 +78,7 @@ mod tests {
                 trace_id: "tr_exp".into(),
                 expected_state_version: expired.state_version,
                 chosen_action: "move_to".into(),
+                args: None,
                 sequence_steps: None,
                 confidence: 0.9,
             })

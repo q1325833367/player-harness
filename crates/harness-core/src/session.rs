@@ -565,12 +565,17 @@ impl SessionRuntime {
         let mut candidates = Vec::new();
         for pb in playbooks {
             if let Some(first_step) = pb.steps.first()
-                && frame.available_atomic_actions.contains(&first_step.action_name)
+                && (frame.available_atomic_actions.contains(&first_step.action_name)
+                    || frame
+                        .action_candidates
+                        .iter()
+                        .any(|c| c.action_name == first_step.action_name))
             {
                 candidates.push(DecisionCandidate {
                     id: format!("playbook:{}", pb.id),
                     kind: CandidateKind::Playbook,
                     action_name: first_step.action_name.clone(),
+                    args: Some(first_step.args.clone()),
                     description: format!(
                         "Playbook `{}` (score={:.2}, wins={}/{}, note={})",
                         pb.name, pb.avg_outcome_score, pb.successes, pb.attempts, pb.last_causal_note
@@ -581,25 +586,41 @@ impl SessionRuntime {
             }
         }
 
-        for act_name in &frame.available_atomic_actions {
-            candidates.push(DecisionCandidate {
-                id: format!("atomic:{act_name}"),
-                kind: CandidateKind::Atomic,
-                action_name: act_name.clone(),
-                description: self
-                    .manifest
-                    .action_spec(act_name)
-                    .map(|s| s.description.clone())
-                    .unwrap_or_else(|| act_name.clone()),
-                playbook_id: None,
-                sequence_steps: None,
-            });
+        if !frame.action_candidates.is_empty() {
+            for cand in &frame.action_candidates {
+                candidates.push(DecisionCandidate {
+                    id: cand.id.clone(),
+                    kind: CandidateKind::Atomic,
+                    action_name: cand.action_name.clone(),
+                    args: (!cand.args.is_empty()).then(|| cand.args.clone()),
+                    description: cand.description.clone(),
+                    playbook_id: None,
+                    sequence_steps: None,
+                });
+            }
+        } else {
+            for act_name in &frame.available_atomic_actions {
+                candidates.push(DecisionCandidate {
+                    id: format!("atomic:{act_name}"),
+                    kind: CandidateKind::Atomic,
+                    action_name: act_name.clone(),
+                    args: None,
+                    description: self
+                        .manifest
+                        .action_spec(act_name)
+                        .map(|s| s.description.clone())
+                        .unwrap_or_else(|| act_name.clone()),
+                    playbook_id: None,
+                    sequence_steps: None,
+                });
+            }
         }
 
         candidates.push(DecisionCandidate {
             id: ESCALATE_UNKNOWN_CANDIDATE.into(),
             kind: CandidateKind::EscalateUnknown,
             action_name: ESCALATE_UNKNOWN_CANDIDATE.into(),
+            args: None,
             description: "Situation unfamiliar or risky; hold and escalate to slow brain".into(),
             playbook_id: None,
             sequence_steps: None,
@@ -729,7 +750,7 @@ impl SessionRuntime {
                     memory_excerpts: recalled_memories,
                     available_actions: frame.available_atomic_actions,
                     player_foundation: None,
-                    image_refs: vec![],
+                    image_refs: frame.image_ref.into_iter().collect(),
                 })
                 .await
             {
@@ -874,6 +895,7 @@ impl SessionRuntime {
             }
         }
 
+        let chosen_args_for_telemetry = chosen.args.clone();
         let trace_id = format!("fast_{}", Uuid::new_v4().simple());
         let reply = match self
             .plugin
@@ -883,6 +905,7 @@ impl SessionRuntime {
                 trace_id: trace_id.clone(),
                 expected_state_version: frame.state_version,
                 chosen_action: chosen.action_name.clone(),
+                args: chosen.args,
                 sequence_steps: chosen.sequence_steps,
                 confidence: answer.confidence,
             })
@@ -920,19 +943,40 @@ impl SessionRuntime {
             }
         }
 
+        let mut telemetry_payload = json!({
+            "frame_id": frame.frame_id,
+            "context_id": frame.context_id,
+            "chosen_candidate": chosen.id,
+            "chosen_action": chosen.action_name,
+            "chosen_args": chosen_args_for_telemetry,
+            "action_handle": reply.action_handle,
+            "playbook_id": chosen.playbook_id,
+            "confidence": answer.confidence,
+            "latency_ms": answer.latency_ms,
+            "had_image": frame.image_ref.is_some(),
+            "usage": answer.usage,
+        });
+        // Zero-manual-labeling flywheel: auto-record high-confidence (>=0.95) multimodal
+        // fast-brain verifications so downstream local vision distillation can train from them.
+        if let Some(ref img) = frame.image_ref
+            && answer.confidence >= 0.95
+            && let Some(obj) = telemetry_payload.as_object_mut()
+        {
+            obj.insert(
+                "pseudo_label".into(),
+                json!({
+                    "image_uri": img.uri,
+                    "context_id": frame.context_id,
+                    "chosen_candidate": chosen.id,
+                    "confidence": answer.confidence,
+                }),
+            );
+        }
         self.player.telemetry.emit(
             &self.player.player_id,
             Some(&self.session_id),
             TelemetryKind::DecisionReply,
-            json!({
-                "frame_id": frame.frame_id,
-                "chosen_candidate": chosen.id,
-                "action_handle": reply.action_handle,
-                "playbook_id": chosen.playbook_id,
-                "confidence": answer.confidence,
-                "latency_ms": answer.latency_ms,
-                "usage": answer.usage,
-            }),
+            telemetry_payload,
         );
 
         Ok(DecisionHandlingOutcome::Dispatched {
@@ -1341,6 +1385,8 @@ mod tests {
             trusted_preconditions: Map::new(),
             untrusted_fields: None,
             available_atomic_actions: vec!["move_to".into()],
+            action_candidates: vec![],
+            image_ref: None,
         };
         let out = session.handle_decision_frame(frame).await.unwrap();
         assert!(matches!(out, DecisionHandlingOutcome::EscalatedToSlowBrain { .. }));

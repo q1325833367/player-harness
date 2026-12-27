@@ -404,6 +404,18 @@ pub struct ActionResultNotification {
 
 // ---------------- Decision Frame & Reply ----------------
 
+/// Optional parameterized action candidate offered by a plugin inside a `DecisionFrame`,
+/// letting the fast `DecisionBrain` choose concrete `(action_name, args)` pairs directly
+/// without duplicating zero-arg action aliases in the manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionActionCandidate {
+    pub id: String,
+    pub action_name: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub args: Map<String, Value>,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionFrame {
     pub session_id: String,
@@ -416,6 +428,14 @@ pub struct DecisionFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untrusted_fields: Option<Map<String, Value>>,
     pub available_atomic_actions: Vec<String>,
+    /// Optional rich parameterized candidates (takes precedence over raw `available_atomic_actions`
+    /// when non-empty, while keeping backwards-compatible atomic fallback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_candidates: Vec<DecisionActionCandidate>,
+    /// Optional visual image reference (e.g. Set-of-Mark annotated frame) for multimodal fast
+    /// decision brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<ImageRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +445,8 @@ pub struct DecisionReplyParams {
     pub trace_id: String,
     pub expected_state_version: u64,
     pub chosen_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_steps: Option<Vec<SequenceStep>>,
     pub confidence: f64,

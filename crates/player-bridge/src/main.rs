@@ -1439,11 +1439,24 @@ async fn mount_cartridge_entry(
                                 // Run decision frame handling off the notification loop so slow-brain
                                 // escalations never head-of-line block incoming events or action results.
                                 let sess = session_bg.clone();
+                                let ctx_id = frame.context_id.clone();
+                                let has_img = frame.image_ref.is_some();
+                                let cand_cnt = frame.action_candidates.len();
                                 tokio::spawn(async move {
                                     match sess.handle_decision_frame(frame).await {
-                                        Ok(out) => tracing::debug!(?out, "decision frame handled"),
+                                        Ok(out) => tracing::info!(
+                                            context = %ctx_id,
+                                            has_img,
+                                            candidates = cand_cnt,
+                                            outcome = ?out,
+                                            "fast-brain decision frame handled"
+                                        ),
                                         Err(e) => {
-                                            tracing::warn!(error = %e, "decision frame handling error");
+                                            tracing::warn!(
+                                                context = %ctx_id,
+                                                error = %e,
+                                                "fast-brain decision frame handling error"
+                                            );
                                         }
                                     }
                                 });
@@ -1621,12 +1634,15 @@ async fn run_brain_self_test(
             trusted_preconditions: pre,
             untrusted_fields: None,
             available_atomic_actions: vec!["dodge_backstep".into(), "basic_attack".into()],
+            action_candidates: vec![],
+            image_ref: None,
         },
         candidates: vec![
             DecisionCandidate {
                 id: "atomic:dodge_backstep".into(),
                 kind: CandidateKind::Atomic,
                 action_name: "dodge_backstep".into(),
+                args: None,
                 description: "Backstep out of incoming attack telegraph while low HP".into(),
                 playbook_id: None,
                 sequence_steps: None,
@@ -1635,6 +1651,7 @@ async fn run_brain_self_test(
                 id: "atomic:basic_attack".into(),
                 kind: CandidateKind::Atomic,
                 action_name: "basic_attack".into(),
+                args: None,
                 description: "Stand still and trade hits with basic attack".into(),
                 playbook_id: None,
                 sequence_steps: None,
@@ -1643,6 +1660,7 @@ async fn run_brain_self_test(
                 id: ESCALATE_UNKNOWN_CANDIDATE.into(),
                 kind: CandidateKind::EscalateUnknown,
                 action_name: ESCALATE_UNKNOWN_CANDIDATE.into(),
+                args: None,
                 description: "Escalate if uncertain".into(),
                 playbook_id: None,
                 sequence_steps: None,

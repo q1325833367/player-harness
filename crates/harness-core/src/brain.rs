@@ -1661,6 +1661,8 @@ pub struct DecisionCandidate {
     pub id: String,
     pub kind: CandidateKind,
     pub action_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Map<String, Value>>,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playbook_id: Option<i64>,
@@ -1770,14 +1772,30 @@ impl DecisionBrainProvider for HttpDecisionsProvider {
         let input_str = serde_json::to_string(&input_obj)?;
 
         // Standard typed-choice Decisions REST payload (e.g., v1beta/decisions):
-        // { model, input, questions: { choose_action: { type: "choice", instructions, criteria } } }
+        // Text-only sends string `input`; when `frame.image_ref` is present and readable,
+        // sends multimodal content parts `[text, image]` natively supported by decision models.
+        let images = query
+            .frame
+            .image_ref
+            .as_ref()
+            .map(|r| load_image_refs_base64(std::slice::from_ref(r)))
+            .unwrap_or_default();
+        let input_payload = if let Some((mime, b64)) = images.into_iter().next() {
+            json!([
+                { "type": "text", "text": input_str },
+                { "type": "image", "data": b64, "mime_type": mime }
+            ])
+        } else {
+            Value::String(input_str)
+        };
+
         let body = json!({
             "model": self.cfg.model,
-            "input": input_str,
+            "input": input_payload,
             "questions": {
                 "choose_action": {
                     "type": "choice",
-                    "instructions": "Select the single best candidate ID for the current trusted preconditions, or escalate_unknown if uncertain or risky.",
+                    "instructions": "Select the single best candidate ID for the current trusted preconditions and attached visual image (if present), or escalate_unknown if uncertain or risky.",
                     "criteria": criteria
                 }
             }
@@ -2011,12 +2029,15 @@ mod tests {
                 trusted_preconditions: serde_json::Map::new(),
                 untrusted_fields: None,
                 available_atomic_actions: vec!["move_to".into()],
+                action_candidates: vec![],
+                image_ref: None,
             },
             candidates: vec![
                 DecisionCandidate {
                     id: "atomic:move_to".into(),
                     kind: CandidateKind::Atomic,
                     action_name: "move_to".into(),
+                    args: None,
                     description: "Move to safe tile".into(),
                     playbook_id: None,
                     sequence_steps: None,
@@ -2025,6 +2046,7 @@ mod tests {
                     id: ESCALATE_UNKNOWN_CANDIDATE.into(),
                     kind: CandidateKind::EscalateUnknown,
                     action_name: ESCALATE_UNKNOWN_CANDIDATE.into(),
+                    args: None,
                     description: "Escalate if unsure".into(),
                     playbook_id: None,
                     sequence_steps: None,
@@ -2055,6 +2077,74 @@ mod tests {
             sent["questions"]["choose_action"]["criteria"]["atomic:move_to"],
             "Move to safe tile"
         );
+    }
+
+    #[tokio::test]
+    async fn http_decisions_provider_sends_multimodal_image_input_when_image_ref_present() {
+        // SAFETY: test-only unique env var name
+        unsafe { std::env::set_var("HARNESS_TEST_DECISION_MM_KEY", "dummy_key") };
+        let tmp = std::env::temp_dir().join(format!(
+            "harness_mm_dec_{}.jpg",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, [0xFFu8, 0xD8, 0xFF, 0xD9]).unwrap();
+        let uri = format!("file:///{}", tmp.to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+
+        let stub = Arc::new(StubDecisionsTransport {
+            seen_body: std::sync::Mutex::new(None),
+        });
+        let provider = HttpDecisionsProvider::with_transport(
+            HttpDecisionsConfig {
+                endpoint_url: "https://decisions.example.test/v1beta/decisions".into(),
+                api_key_env: "HARNESS_TEST_DECISION_MM_KEY".into(),
+                api_key_header: "x-goog-api-key".into(),
+                model: "test-decision-model".into(),
+                proxy_url: None,
+                timeout_ms: 2000,
+            },
+            stub.clone(),
+        );
+        let query = DecisionQuery {
+            frame: ogap_protocol::DecisionFrame {
+                session_id: "s1".into(),
+                frame_id: "f_mm".into(),
+                context_id: "modal_choice".into(),
+                state_version: 5,
+                ttl_ms: 2000,
+                issued_at: chrono::Utc::now(),
+                trusted_preconditions: serde_json::Map::new(),
+                untrusted_fields: None,
+                available_atomic_actions: vec!["move_to".into()],
+                action_candidates: vec![],
+                image_ref: Some(ImageRef {
+                    uri,
+                    mime: "image/jpeg".into(),
+                    width: 960,
+                    height: 546,
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+                }),
+            },
+            candidates: vec![DecisionCandidate {
+                id: "atomic:move_to".into(),
+                kind: CandidateKind::Atomic,
+                action_name: "move_to".into(),
+                args: None,
+                description: "Move to safe tile".into(),
+                playbook_id: None,
+                sequence_steps: None,
+            }],
+            active_stance: None,
+        };
+        let _ = provider.decide(&query).await.unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let sent = stub.seen_body.lock().unwrap().clone().unwrap();
+        let parts = sent["input"].as_array().expect("multimodal input must be array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["mime_type"], "image/jpeg");
+        assert_eq!(parts[1]["data"], "/9j/2Q==");
     }
 
     #[test]
