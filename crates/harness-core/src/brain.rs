@@ -1382,9 +1382,43 @@ fn extract_assistant_text_from_message(msg: &Value) -> Option<String> {
     None
 }
 
+fn extract_assistant_error(msg: &Value) -> Option<String> {
+    let stop_is_err = msg
+        .get("stopReason")
+        .or_else(|| msg.get("stop_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("error"));
+    let is_err_flag = msg
+        .get("isError")
+        .or_else(|| msg.get("is_error"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let err_msg = msg
+        .get("errorMessage")
+        .or_else(|| msg.get("error_message"))
+        .or_else(|| msg.get("error"))
+        .and_then(|v| {
+            v.as_str()
+                .map(ToOwned::to_owned)
+                .or_else(|| v.get("message").and_then(Value::as_str).map(ToOwned::to_owned))
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if stop_is_err || is_err_flag || err_msg.is_some() {
+        Some(err_msg.unwrap_or_else(|| "provider returned stopReason=error".to_string()))
+    } else {
+        None
+    }
+}
+
 /// Parses stdout from a headless CLI runner: supports both plain JSON responses and
 /// NDJSON/structured event streams carrying assistant text plus per-turn token usage.
+/// Fails fast on provider error envelopes (`stopReason="error"`, `errorMessage`, `isError`)
+/// and NEVER falls back to parsing an outer RPC event envelope as a valid empty response.
 fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrainResponse> {
+    let mut saw_event_envelope = false;
+    let mut provider_error: Option<String> = None;
     let mut agent_end_text: Option<String> = None;
     let mut agent_end_usage: Option<TokenUsage> = None;
     let mut msg_end_text: Option<String> = None;
@@ -1405,6 +1439,7 @@ fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrai
         };
         match ev_type {
             "agent_end" => {
+                saw_event_envelope = true;
                 if let Some(msgs) = v.get("messages").and_then(Value::as_array) {
                     let mut total = TokenUsage::default();
                     let mut saw_usage = false;
@@ -1412,6 +1447,9 @@ fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrai
                     for m in msgs {
                         if m.get("role").and_then(Value::as_str) != Some("assistant") {
                             continue;
+                        }
+                        if let Some(err) = extract_assistant_error(m) {
+                            provider_error = Some(err);
                         }
                         if let Some(t) = extract_assistant_text_from_message(m) {
                             last_txt = Some(t);
@@ -1429,21 +1467,31 @@ fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrai
                     }
                 }
             }
-            "message_end" => {
+            "message_end" | "turn_end" => {
+                saw_event_envelope = true;
                 if let Some(m) = v.get("message")
                     && m.get("role").and_then(Value::as_str) == Some("assistant")
                 {
-                    if let Some(t) = extract_assistant_text_from_message(m) {
-                        msg_end_text = Some(t);
+                    if let Some(err) = extract_assistant_error(m) {
+                        provider_error = Some(err);
                     }
-                    if let Some(u) = m.get("usage").and_then(TokenUsage::from_json_value) {
-                        msg_end_usage
-                            .get_or_insert_with(TokenUsage::default)
-                            .add_assign(&u);
+                    if ev_type == "message_end" {
+                        if let Some(t) = extract_assistant_text_from_message(m) {
+                            msg_end_text = Some(t);
+                        }
+                        if let Some(u) = m.get("usage").and_then(TokenUsage::from_json_value) {
+                            msg_end_usage
+                                .get_or_insert_with(TokenUsage::default)
+                                .add_assign(&u);
+                        }
                     }
                 }
             }
             "result" => {
+                saw_event_envelope = true;
+                if let Some(err) = extract_assistant_error(&v) {
+                    provider_error = Some(err);
+                }
                 if let Some(r) = v.get("result").and_then(Value::as_str) {
                     let t = r.trim();
                     if !t.is_empty() {
@@ -1468,10 +1516,24 @@ fn parse_cli_slow_brain_output(raw: &str, provider_tag: &str) -> Result<SlowBrai
         (None, None)
     };
 
+    if let Some(err) = provider_error
+        && text.is_none()
+    {
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) provider error: {err}"
+        )));
+    }
+
     if let Some(t) = text {
         let mut resp = parse_slow_brain_json(&t, provider_tag)?;
         resp.usage = usage;
         return Ok(resp);
+    }
+
+    if saw_event_envelope {
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) event stream returned empty assistant content"
+        )));
     }
 
     let mut resp = parse_slow_brain_json(raw, provider_tag)?;
@@ -1504,9 +1566,26 @@ fn parse_slow_brain_json(raw: &str, provider_tag: &str) -> Result<SlowBrainRespo
             truncate_chars_with_suffix(json_slice, 160, "...")
         ))
     })?;
-    if !val.is_object() {
+    let Some(obj) = val.as_object() else {
         return Err(HarnessError::Adapter(format!(
             "slow-brain ({provider_tag}) JSON root must be an object"
+        )));
+    };
+    const EXPECTED_KEYS: &[&str] = &[
+        "thought_summary",
+        "proposed_actions",
+        "memory_writes",
+        "playbook_writes",
+        "chat_reply",
+        "commitment_writes",
+        "contact_updates",
+        "active_stance",
+        "session_control",
+    ];
+    if !EXPECTED_KEYS.iter().any(|k| obj.contains_key(*k)) {
+        return Err(HarnessError::Adapter(format!(
+            "slow-brain ({provider_tag}) JSON object missing any recognized response field (keys={:?})",
+            obj.keys().collect::<Vec<_>>()
         )));
     }
     let clear_active_stance = val
@@ -2044,6 +2123,20 @@ mod tests {
         assert_eq!(u2.input_tokens, 100);
         assert_eq!(u2.output_tokens, 20);
         assert_eq!(u2.total_tokens, 120);
+
+        // Regression from val2 tick=134: provider OAuth/quota error envelope with `stopReason: "error"`
+        // and `content: []` MUST fail fast with the real `errorMessage` (NEVER silently return Ok!).
+        let oauth_err_ndjson = r#"{"type":"agent_end","messages":[{"role":"assistant","content":[],"usage":{"input":0,"output":0,"totalTokens":0},"stopReason":"error","errorMessage":"OAuth refresh failed: sign-in is no longer valid. Run /login."}]}"#;
+        let err = parse_cli_slow_brain_output(oauth_err_ndjson, "cli_rpc").unwrap_err();
+        assert!(
+            err.to_string().contains("OAuth refresh failed"),
+            "expected explicit provider error message, got: {err}"
+        );
+
+        // Empty agent_end without errorMessage AND alien non-schema JSON objects must also fail fast!
+        let empty_end = r#"{"type":"agent_end","messages":[{"role":"assistant","content":[]}]}"#;
+        assert!(parse_cli_slow_brain_output(empty_end, "cli_rpc").is_err());
+        assert!(parse_slow_brain_json(r#"{"type":"agent_end","messages":[]}"#, "test").is_err());
     }
 
     #[tokio::test]
