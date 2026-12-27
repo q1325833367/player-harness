@@ -457,6 +457,7 @@ impl PlayerRuntime {
                         memory_excerpts: vec![],
                         available_actions: avail_actions,
                         player_foundation: None,
+                        image_refs: vec![],
                     };
                     match self.slow_brain.deliberate(&req).await {
                         Ok(resp) if !resp.thought_summary.trim().is_empty() => (

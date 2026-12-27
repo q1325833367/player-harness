@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harness_core::ReflectionContext;
-use harness_core::ogap::{ActionExecutionStatus, GameManifest, ObserveResult};
+use harness_core::ogap::{ActionExecutionStatus, GameManifest, ObserveResult, RiskTier, SequenceStep};
 use serde_json::{Map, Value, json};
 
 const MAX_TRACKED_ACTION_RESULTS: usize = 256;
@@ -143,6 +143,123 @@ pub(crate) fn is_retryable_act_error(err_msg: &str) -> bool {
         || err_msg.contains("rate limit")
 }
 
+/// Returns true when an `observe()` error indicates a temporarily paused/minimized display
+/// where tearing down and reconnecting the healthy WebSocket session would only cause a
+/// reconnect storm.
+pub(crate) fn is_transient_display_paused_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("minimized")
+        || lower.contains("window is hidden")
+        || lower.contains("iconic")
+}
+
+/// Builds a compact, high-signal action specification map from the active `GameManifest`
+/// (`description`, `required`, and concise per-arg type/enum/range descriptors) so the Slow
+/// Brain sees exact parameter contracts without prompt bloat.
+pub(crate) fn build_compact_action_specs(manifest: &GameManifest) -> Map<String, Value> {
+    let mut out = Map::new();
+    for action in &manifest.actions {
+        let short_desc: String = action.description.trim().chars().take(96).collect();
+        let props = action
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object);
+        let req_keys: Vec<Value> = action
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| Value::String(s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let has_props = props.is_some_and(|p| !p.is_empty());
+        if !has_props && req_keys.is_empty() {
+            if !short_desc.is_empty() {
+                out.insert(action.name.clone(), Value::String(short_desc));
+            }
+            continue;
+        }
+
+        let mut spec_obj = Map::new();
+        if !short_desc.is_empty() {
+            spec_obj.insert("desc".into(), Value::String(short_desc));
+        }
+        if !req_keys.is_empty() {
+            spec_obj.insert("required".into(), Value::Array(req_keys));
+        }
+        if let Some(p_map) = props {
+            let mut arg_hints = Map::new();
+            for (k, schema) in p_map {
+                let mut desc = schema
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("any")
+                    .to_string();
+                if let Some(en) = schema.get("enum").and_then(Value::as_array) {
+                    let vals: Vec<String> = en
+                        .iter()
+                        .map(|v| v.as_str().map(ToOwned::to_owned).unwrap_or_else(|| v.to_string()))
+                        .collect();
+                    if !vals.is_empty() {
+                        desc = format!("enum({})", vals.join("|"));
+                    }
+                } else {
+                    let min_s = schema.get("minimum").map(Value::to_string);
+                    let max_s = schema.get("maximum").map(Value::to_string);
+                    match (min_s, max_s) {
+                        (Some(lo), Some(hi)) => desc = format!("{desc}({lo}..{hi})"),
+                        (Some(lo), None) => desc = format!("{desc}(>={lo})"),
+                        (None, Some(hi)) => desc = format!("{desc}(<={hi})"),
+                        (None, None) => {}
+                    }
+                }
+                arg_hints.insert(k.clone(), Value::String(desc));
+            }
+            spec_obj.insert("args".into(), Value::Object(arg_hints));
+        }
+        out.insert(action.name.clone(), Value::Object(spec_obj));
+    }
+    out
+}
+
+/// Validates that every playbook step references a declared `RiskTier::Normal` manifest action,
+/// supplies all `required` input schema keys, and does not invent undeclared argument keys.
+pub(crate) fn validate_playbook_steps(manifest: &GameManifest, steps: &[SequenceStep]) -> bool {
+    if steps.is_empty() {
+        return false;
+    }
+    steps.iter().all(|step| {
+        let Some(spec) = manifest.action_spec(&step.action_name) else {
+            return false;
+        };
+        if spec.risk_tier != RiskTier::Normal {
+            return false;
+        }
+        if let Some(req_arr) = spec.input_schema.get("required").and_then(Value::as_array) {
+            for r in req_arr {
+                if let Some(req_key) = r.as_str()
+                    && !step.args.contains_key(req_key)
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(props) = spec.input_schema.get("properties").and_then(Value::as_object)
+            && !props.is_empty()
+        {
+            for k in step.args.keys() {
+                if !props.contains_key(k) {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
 /// Preserves session resume parameters across multi-attempt plugin reconnects so a transient
 /// failed reconnect retries with bounded exponential backoff instead of dropping into standby.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,9 +327,15 @@ impl SessionKpiAccumulator {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActionOutcomeRecord {
+    status: ActionExecutionStatus,
+    detail: String,
+}
+
 #[derive(Default)]
 struct ActionOutcomeLedger {
-    statuses: HashMap<String, ActionExecutionStatus>,
+    statuses: HashMap<String, ActionOutcomeRecord>,
     order: VecDeque<String>,
 }
 
@@ -256,7 +379,12 @@ impl BridgeSignals {
         self.event_wakeup.notify_waiters();
     }
 
-    pub fn record_action_result(&self, handle: String, status: ActionExecutionStatus) {
+    pub fn record_action_result(
+        &self,
+        handle: String,
+        status: ActionExecutionStatus,
+        detail: String,
+    ) {
         if let Ok(mut guard) = self.outcomes.lock() {
             if !guard.statuses.contains_key(&handle) {
                 guard.order.push_back(handle.clone());
@@ -266,10 +394,20 @@ impl BridgeSignals {
                     }
                 }
             }
-            guard.statuses.insert(handle, status);
+            guard
+                .statuses
+                .insert(handle, ActionOutcomeRecord { status, detail });
         }
         self.action_result_gen.fetch_add(1, Ordering::Release);
         self.action_result_notify.notify_waiters();
+    }
+
+    pub fn outcome_of(&self, handle: &str) -> Option<(ActionExecutionStatus, String)> {
+        let guard = self.outcomes.lock().ok()?;
+        guard
+            .statuses
+            .get(handle)
+            .map(|r| (r.status.clone(), r.detail.clone()))
     }
 
     pub fn all_handles_settled(&self, accepted: &[(String, String)]) -> bool {
@@ -287,7 +425,11 @@ impl BridgeSignals {
             return false;
         };
         accepted.iter().any(|(h, name)| {
-            name != "wait" && guard.statuses.get(h) == Some(&ActionExecutionStatus::Completed)
+            name != "wait"
+                && guard
+                    .statuses
+                    .get(h)
+                    .is_some_and(|r| r.status == ActionExecutionStatus::Completed)
         })
     }
 
@@ -296,7 +438,7 @@ impl BridgeSignals {
             return;
         };
         for (h, _) in accepted {
-            match guard.statuses.get(h) {
+            match guard.statuses.get(h).map(|r| &r.status) {
                 Some(ActionExecutionStatus::Completed) => kpi.actions_completed += 1,
                 Some(ActionExecutionStatus::Failed) => kpi.actions_failed += 1,
                 Some(ActionExecutionStatus::Interrupted) => kpi.actions_interrupted += 1,

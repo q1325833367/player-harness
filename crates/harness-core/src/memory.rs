@@ -564,7 +564,7 @@ impl PlayerMemoryStore {
             SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
             FROM memories
             WHERE layer = 'episodic' AND consolidated = 0
-            ORDER BY id ASC
+            ORDER BY id DESC
             LIMIT ?1
             "#,
         )?;
@@ -573,7 +573,59 @@ impl PlayerMemoryStore {
         for row in rows {
             out.push(row?);
         }
+        // Return the newest `limit` entries in chronological order so post-session reflection
+        // always consolidates the most recent match instead of a stale FIFO backlog.
+        out.reverse();
         Ok(out)
+    }
+
+    /// Returns true if an episodic memory with identical normalized text or high character-bigram
+    /// Jaccard similarity (`>= 0.65`) was already written for `(scope, game_id)` within
+    /// `window_secs`, preventing per-tick narrative spam from flooding reflection queues.
+    pub fn has_similar_recent_episodic(
+        &self,
+        scope: &MemoryScope,
+        game_id: &str,
+        content: &str,
+        window_secs: i64,
+    ) -> Result<bool> {
+        let norm_new = normalize_for_dedup(content);
+        if norm_new.is_empty() {
+            return Ok(true);
+        }
+        let cutoff = (Utc::now() - chrono::Duration::seconds(window_secs.max(1))).to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT content
+            FROM memories
+            WHERE layer = 'episodic'
+              AND scope = ?1
+              AND game_id = ?2
+              AND created_at >= ?3
+            ORDER BY id DESC
+            LIMIT 8
+            "#,
+        )?;
+        let rows = stmt.query_map(params![scope.as_db(), game_id, cutoff], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let new_bigrams = char_bigrams(&norm_new);
+        for row in rows {
+            let existing = row?;
+            let norm_old = normalize_for_dedup(&existing);
+            if norm_old == norm_new {
+                return Ok(true);
+            }
+            let old_bigrams = char_bigrams(&norm_old);
+            if !new_bigrams.is_empty() && !old_bigrams.is_empty() {
+                let inter = new_bigrams.intersection(&old_bigrams).count();
+                let union = new_bigrams.union(&old_bigrams).count();
+                if union > 0 && (inter as f64 / union as f64) >= 0.65 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn mark_memories_consolidated(&self, ids: &[i64]) -> Result<()> {
@@ -1291,6 +1343,21 @@ impl PlayerMemoryStore {
     }
 }
 
+fn normalize_for_dedup(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn char_bigrams(s: &str) -> std::collections::HashSet<(char, char)> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 2 {
+        return std::collections::HashSet::new();
+    }
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1619,5 +1686,61 @@ mod tests {
             "WAL file must be absent or 0 bytes after clean close"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconsolidated_episodic_picks_newest_first_and_dedup_blocks_spam() {
+        let store = PlayerMemoryStore::open_in_memory().unwrap();
+        let scope = MemoryScope::Game("g1".into());
+        for i in 1..=25 {
+            store
+                .save_memory_scoped(
+                    scope.clone(),
+                    "g1",
+                    MemoryLayer::Episodic,
+                    Provenance::SelfReflection,
+                    "turn",
+                    &format!("distinct event number {i} happened in match"),
+                    0.6,
+                )
+                .unwrap();
+        }
+        let batch = store.list_unconsolidated_episodic(5).unwrap();
+        assert_eq!(batch.len(), 5);
+        assert!(batch[0].content.contains("number 21"));
+        assert!(batch[4].content.contains("number 25"));
+
+        // Exact & near-duplicate spam within 180s is detected across CJK and Latin text
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g1",
+                MemoryLayer::Episodic,
+                Provenance::SelfReflection,
+                "state",
+                "阶段四低血量准备在战斗结束后大搜稳血",
+                0.6,
+            )
+            .unwrap();
+        assert!(
+            store
+                .has_similar_recent_episodic(
+                    &scope,
+                    "g1",
+                    "阶段四低血量，准备在战斗结束后大搜稳血。",
+                    180,
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_similar_recent_episodic(
+                    &scope,
+                    "g1",
+                    "本局获得第一名，核心教训是及时合成关键成装。",
+                    180,
+                )
+                .unwrap()
+        );
     }
 }

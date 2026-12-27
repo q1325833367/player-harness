@@ -729,6 +729,7 @@ impl SessionRuntime {
                     memory_excerpts: recalled_memories,
                     available_actions: frame.available_atomic_actions,
                     player_foundation: None,
+                    image_refs: vec![],
                 })
                 .await
             {

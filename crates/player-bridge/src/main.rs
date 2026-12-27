@@ -7,6 +7,7 @@
 
 mod loop_helpers;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use harness_core::ogap::{
-    ActionResultNotification, DecisionFrame, ERR_SESSION_EXPIRED, METHOD_ACTION_RESULT,
-    METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin, ObserveParams, OgapPlugin, PlayerAuth,
-    PlayerAuthKind, RiskTier, WsOgapPluginClient,
+    ActionExecutionStatus, ActionResultNotification, DecisionFrame, ERR_SESSION_EXPIRED,
+    METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin, ObserveParams,
+    OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
     CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig, CliRpcSlowBrain,
@@ -29,9 +30,10 @@ use harness_core::{
     TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
-    BridgeSignals, ReconnectState, SessionKpiAccumulator, build_deliberation_query_hint,
-    canonicalize_meta_for_stall_guard, compute_settle_budget_ms, is_retryable_act_error,
-    should_reset_terminal_reflection,
+    BridgeSignals, ReconnectState, SessionKpiAccumulator, build_compact_action_specs,
+    build_deliberation_query_hint, canonicalize_meta_for_stall_guard, compute_settle_budget_ms,
+    is_retryable_act_error, is_transient_display_paused_error, should_reset_terminal_reflection,
+    validate_playbook_steps,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -118,6 +120,7 @@ fn default_ignore_volatile_keys() -> Vec<String> {
         "captured_at".into(),
         "latency_ms".into(),
         "elapsed_ms".into(),
+        "last_action_error".into(),
     ]
 }
 
@@ -437,6 +440,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut session_slow_usage = TokenUsage::default();
     let mut session_kpi = SessionKpiAccumulator::default();
+    let mut recent_action_outcomes: VecDeque<Value> = VecDeque::new();
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
@@ -533,10 +537,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         error = %e.message,
                         "observe failed transiently; backing off instead of terminating"
                     );
-                    let needs_reconnect = e.code == ERR_SESSION_EXPIRED || observe_err_streak >= 3;
+                    let display_paused = is_transient_display_paused_error(&e.message);
+                    let needs_reconnect = e.code == ERR_SESSION_EXPIRED
+                        || (!display_paused && observe_err_streak >= 3);
+                    let max_backoff = if display_paused { 10_000 } else { 5_000 };
                     let backoff_ms = 500u64
-                        .saturating_mul(1u64 << observe_err_streak.saturating_sub(1).min(4))
-                        .min(5_000);
+                        .saturating_mul(1u64 << observe_err_streak.saturating_sub(1).min(5))
+                        .min(max_backoff);
                     if needs_reconnect && mounted_entry.is_some() {
                         let prev_sid = current.session.session_id.clone();
                         let last_seq = signals.last_event_seq.load(Ordering::Acquire);
@@ -608,20 +615,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (mems, pbs)
             };
 
-            let action_schemas: Map<String, Value> = current
-                .session
-                .manifest
-                .actions
-                .iter()
-                .filter_map(|a| {
-                    let props = a.input_schema.get("properties").and_then(Value::as_object)?;
-                    if props.is_empty() {
-                        return None;
-                    }
-                    let keys: Vec<Value> = props.keys().map(|k| Value::String(k.clone())).collect();
-                    Some((a.name.clone(), Value::Array(keys)))
-                })
-                .collect();
+            let action_specs = build_compact_action_specs(&current.session.manifest);
 
             let mut trusted_ctx = json!({
                 "mode": "in_game",
@@ -629,10 +623,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "channel": obs.channel,
                 "state_version": obs.state_version,
                 "trusted_meta": obs.trusted_meta,
-                "action_arg_keys": action_schemas,
+                "action_specs": action_specs,
                 "available_cartridges": catalog.summary_for_brain(),
                 "lifecycle_hint": "You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."
             });
+            if !recent_action_outcomes.is_empty()
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert(
+                    "recent_action_outcomes".into(),
+                    Value::Array(recent_action_outcomes.iter().cloned().collect()),
+                );
+            }
             if let Some(ref stance) = current_stance
                 && let Some(obj) = trusted_ctx.as_object_mut()
             {
@@ -691,11 +693,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|a| a.name.clone())
                     .collect(),
                 player_foundation: cfg.player_foundation.clone(),
+                image_refs: obs.image_ref.into_iter().collect(),
             };
 
             let delib_started = Instant::now();
             let pre_delib_high_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
+            let mut accepted_args: Vec<Map<String, Value>> = Vec::new();
             let mut aborted_for_high_event = false;
             let delib_outcome = {
                 let sd_fut = shutdown_notify.notified();
@@ -808,7 +812,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .execute_slow_action_with_context(
                                     trace_id,
                                     act.action_name.clone(),
-                                    act.args,
+                                    act.args.clone(),
                                     None,
                                     prompt_tainted,
                                 )
@@ -819,6 +823,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 session_kpi.actions_accepted += 1;
                                 accepted_handles
                                     .push((res.action_handle.clone(), act.action_name.clone()));
+                                accepted_args.push(act.args);
                                 tracing::info!(
                                     action = %act.action_name,
                                     handle = %res.action_handle,
@@ -826,11 +831,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "slow-brain action accepted"
                                 );
                             }
-                            Err(e) => tracing::warn!(
-                                action = %act.action_name,
-                                error = %e,
-                                "slow-brain action rejected"
-                            ),
+                            Err(e) => {
+                                let detail: String = e.to_string().chars().take(140).collect();
+                                push_recent_outcome(
+                                    &mut recent_action_outcomes,
+                                    tick,
+                                    &act.action_name,
+                                    &act.args,
+                                    "rejected",
+                                    &detail,
+                                );
+                                tracing::warn!(
+                                    action = %act.action_name,
+                                    error = %e,
+                                    "slow-brain action rejected"
+                                );
+                            }
                         }
                     }
                     pending_control = resp.session_control;
@@ -906,6 +922,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 signals.tally_outcomes(&accepted_handles, &mut session_kpi);
+                for ((handle, act_name), act_args) in
+                    accepted_handles.iter().zip(accepted_args.iter())
+                {
+                    let (status_str, detail) = match signals.outcome_of(handle) {
+                        Some((ActionExecutionStatus::Completed, d)) => ("completed", d),
+                        Some((ActionExecutionStatus::Failed, d)) => ("failed", d),
+                        Some((ActionExecutionStatus::Interrupted, d)) => ("interrupted", d),
+                        None => ("timeout_pending", "settle wait elapsed before plugin result".into()),
+                    };
+                    push_recent_outcome(
+                        &mut recent_action_outcomes,
+                        tick,
+                        act_name,
+                        act_args,
+                        status_str,
+                        &detail,
+                    );
+                }
                 // Productivity signal is true ONLY when >=1 non-wait action actually completed!
                 did_productive_action = signals.has_completed_non_wait(&accepted_handles);
             }
@@ -952,6 +986,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 memory_excerpts: memories,
                 available_actions: vec![],
                 player_foundation: cfg.player_foundation.clone(),
+                image_refs: vec![],
             };
             let delib_started = Instant::now();
             let standby_outcome = {
@@ -1020,6 +1055,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         mounted_entry = None;
                         pending_reconnect = None;
                         last_loop_sig.clear();
+                        recent_action_outcomes.clear();
                         repeat_count = 0;
                         reflected_in_terminal_scene = false;
                         tracing::info!(game_id = %m.session.manifest.game_id, %reason, "player unmounted cartridge (logged out)");
@@ -1062,6 +1098,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         mounted_entry = Some(entry);
                                         pending_reconnect = None;
                                         last_loop_sig.clear();
+                                        recent_action_outcomes.clear();
                                         repeat_count = 0;
                                         reflected_in_terminal_scene = false;
                                         session_kpi.reset_for_next_session();
@@ -1347,10 +1384,18 @@ async fn mount_cartridge_entry(
                             {
                                 let handle = ar.action_handle.clone();
                                 let status = ar.status.clone();
+                                let detail = ar
+                                    .causal_trace
+                                    .post_state_summary
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned)
+                                    .or_else(|| ar.causal_trace.interruption_reason.clone())
+                                    .unwrap_or_default();
                                 if let Err(e) = session_bg.handle_action_result(ar).await {
                                     tracing::warn!(error = %e, "action_result handling error");
                                 }
-                                signals.record_action_result(handle, status);
+                                signals.record_action_result(handle, status, detail);
                             } else {
                                 signals.action_result_gen.fetch_add(1, Ordering::Release);
                                 signals.action_result_notify.notify_waiters();
@@ -1392,6 +1437,31 @@ async fn mount_cartridge_entry(
     })
 }
 
+fn push_recent_outcome(
+    ring: &mut VecDeque<Value>,
+    tick: u64,
+    action: &str,
+    args: &Map<String, Value>,
+    status: &str,
+    detail: &str,
+) {
+    let mut entry = Map::new();
+    entry.insert("tick".into(), json!(tick));
+    entry.insert("action".into(), json!(action));
+    if !args.is_empty() {
+        entry.insert("args".into(), Value::Object(args.clone()));
+    }
+    entry.insert("status".into(), json!(status));
+    let short_detail: String = detail.trim().chars().take(140).collect();
+    if !short_detail.is_empty() {
+        entry.insert("detail".into(), json!(short_detail));
+    }
+    ring.push_back(Value::Object(entry));
+    while ring.len() > 5 {
+        ring.pop_front();
+    }
+}
+
 fn persist_brain_outputs(
     player: &PlayerRuntime,
     default_game: &str,
@@ -1405,37 +1475,49 @@ fn persist_brain_outputs(
         } else {
             Provenance::SelfReflection
         };
+        let mut saved_mem_count = 0usize;
         for mw in &resp.memory_writes {
+            if saved_mem_count >= 2 {
+                break;
+            }
+            let content = mw.content.trim();
+            if content.chars().count() < 12 {
+                continue;
+            }
             let scope = if mw.scope == "game" {
                 MemoryScope::Game(default_game.to_string())
             } else {
                 MemoryScope::Global
             };
+            if mem
+                .has_similar_recent_episodic(&scope, default_game, content, 180)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if let Err(e) = mem.save_memory_scoped(
                 scope,
                 default_game,
                 MemoryLayer::Episodic,
                 write_prov,
                 &mw.entities,
-                &mw.content,
+                content,
                 0.6,
             ) {
                 tracing::warn!(error = %e, "failed to persist memory write");
+            } else {
+                saved_mem_count += 1;
             }
         }
         if !prompt_tainted && default_game != "global" {
             for pb in &resp.playbook_writes {
                 // Strictly lock playbook target to the currently mounted `default_game`
-                // and require EVERY step to exist in the manifest with `RiskTier::Normal`.
+                // and require EVERY step to exist in the manifest with `RiskTier::Normal`
+                // AND satisfy all manifest `required` / declared parameter keys.
                 let target_matches_mounted = pb.game_id.trim().is_empty()
                     || pb.game_id.trim() == default_game;
-                let steps_valid = !pb.steps.is_empty()
-                    && manifest.is_some_and(|m| {
-                        pb.steps.iter().all(|s| {
-                            m.action_spec(&s.action_name)
-                                .is_some_and(|spec| spec.risk_tier == RiskTier::Normal)
-                        })
-                    });
+                let steps_valid = manifest
+                    .is_some_and(|m| validate_playbook_steps(m, &pb.steps));
                 if target_matches_mounted
                     && !pb.name.trim().is_empty()
                     && steps_valid
@@ -1553,6 +1635,7 @@ async fn run_brain_self_test(
         memory_excerpts: vec![],
         available_actions: vec!["move_to".into()],
         player_foundation: None,
+        image_refs: vec![],
     };
     match slow.deliberate(&req).await {
         Ok(resp) => println!(
@@ -1624,7 +1707,12 @@ mod tests {
                     trigger_conditions: json!({}),
                     steps: vec![SequenceStep {
                         action_name: "move_to".into(),
-                        args: Map::new(),
+                        args: {
+                            let mut a = Map::new();
+                            a.insert("x".into(), json!(10));
+                            a.insert("y".into(), json!(20));
+                            a
+                        },
                         abort_on_event: vec![],
                     }],
                 },
@@ -1635,7 +1723,12 @@ mod tests {
                     trigger_conditions: json!({}),
                     steps: vec![SequenceStep {
                         action_name: "move_to".into(),
-                        args: Map::new(),
+                        args: {
+                            let mut a = Map::new();
+                            a.insert("x".into(), json!(10));
+                            a.insert("y".into(), json!(20));
+                            a
+                        },
                         abort_on_event: vec![],
                     }],
                 },
@@ -1722,10 +1815,12 @@ mod tests {
         signals.record_action_result(
             "h_fail".into(),
             harness_core::ogap::ActionExecutionStatus::Failed,
+            "target blocked".into(),
         );
         signals.record_action_result(
             "h_wait".into(),
             harness_core::ogap::ActionExecutionStatus::Completed,
+            "waited 500ms".into(),
         );
         assert!(signals.all_handles_settled(&accepted));
         assert!(
@@ -1737,6 +1832,7 @@ mod tests {
         signals.record_action_result(
             "h_ok".into(),
             harness_core::ogap::ActionExecutionStatus::Completed,
+            "moved".into(),
         );
         assert!(signals.has_completed_non_wait(&accepted2));
 
@@ -1836,5 +1932,108 @@ mod tests {
                 "active gameplay scene {gameplay:?} MUST reset reflected_in_terminal_scene for next session"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wave2_action_specs_playbook_schema_stall_error_strip_and_memory_dedup() {
+        // 1) StallGuard strips oscillating `last_action_error`
+        let ignore = default_ignore_volatile_keys();
+        let mut s1 = Map::new();
+        s1.insert("active_scene".into(), json!("unknown"));
+        s1.insert("last_action_error".into(), json!({"action": "tap", "detail": "err A"}));
+        let mut s2 = Map::new();
+        s2.insert("active_scene".into(), json!("unknown"));
+        s2.insert("last_action_error".into(), json!({"action": "click_text", "detail": "err B longer"}));
+        assert_eq!(
+            canonicalize_meta_for_stall_guard(&s1, &ignore),
+            canonicalize_meta_for_stall_guard(&s2, &ignore),
+            "oscillating last_action_error must NOT reset StallGuard repeat_count"
+        );
+
+        // 2) Minimized / hidden display errors are recognized as paused display (no reconnect storm)
+        assert!(is_transient_display_paused_error("capture failed: target window is minimized"));
+        assert!(!is_transient_display_paused_error("ws connection reset by peer"));
+
+        // 3) Compact action specs include description, required keys, and arg schemas
+        let hs = MockOgapPlugin::new()
+            .handshake(harness_core::ogap::HandshakeParams {
+                protocol_ver: harness_core::ogap::OGAP_PROTOCOL_VERSION.into(),
+                auth: PlayerAuth {
+                    kind: PlayerAuthKind::PlayerCredentials,
+                    account_id: "tester".into(),
+                    secret: "secret".into(),
+                },
+                resume_session_id: None,
+                last_acked_seq: None,
+            })
+            .await
+            .unwrap();
+        let specs = build_compact_action_specs(&hs.manifest);
+        let mv_spec = specs.get("move_to").expect("move_to spec");
+        assert!(mv_spec["desc"].as_str().is_some_and(|d| !d.is_empty()));
+        assert_eq!(mv_spec["required"], json!(["x", "y"]));
+        assert_eq!(mv_spec["args"]["x"], json!("integer"));
+
+        // 4) Playbook schema validation rejects missing required args AND undeclared arg keys
+        let bad_missing = vec![SequenceStep {
+            action_name: "move_to".into(),
+            args: Map::new(),
+            abort_on_event: vec![],
+        }];
+        assert!(!validate_playbook_steps(&hs.manifest, &bad_missing));
+
+        let mut bad_extra_args = Map::new();
+        bad_extra_args.insert("x".into(), json!(1));
+        bad_extra_args.insert("y".into(), json!(2));
+        bad_extra_args.insert("ms".into(), json!(1500));
+        let bad_extra = vec![SequenceStep {
+            action_name: "move_to".into(),
+            args: bad_extra_args,
+            abort_on_event: vec![],
+        }];
+        assert!(!validate_playbook_steps(&hs.manifest, &bad_extra));
+
+        // 5) persist_brain_outputs deduplicates similar memory_writes and caps at 2 per tick
+        let mem = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        let brain = Arc::new(MockSlowBrain {
+            fixed_response: SlowBrainResponse::default(),
+            fail_always: false,
+        });
+        let player = PlayerRuntime::new(
+            "p_dedup",
+            mem.clone(),
+            brain,
+            InMemoryTelemetrySink::new(),
+            InMemoryContactChannel::new(4),
+        );
+        let resp = SlowBrainResponse {
+            thought_summary: "ok".into(),
+            memory_writes: vec![
+                ProposedMemoryWrite {
+                    scope: "game".into(),
+                    entities: "e1".into(),
+                    content: "First durable lesson about managing economy early.".into(),
+                },
+                ProposedMemoryWrite {
+                    scope: "game".into(),
+                    entities: "e1".into(),
+                    content: "First durable lesson about managing economy early!".into(),
+                },
+                ProposedMemoryWrite {
+                    scope: "game".into(),
+                    entities: "e2".into(),
+                    content: "Second distinct lesson about defensive positioning.".into(),
+                },
+                ProposedMemoryWrite {
+                    scope: "game".into(),
+                    entities: "e3".into(),
+                    content: "Third distinct lesson capped beyond 2 per tick.".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        persist_brain_outputs(&player, &hs.manifest.game_id, Some(&hs.manifest), &resp, false);
+        let stored = mem.lock().unwrap().list_recent_memories(10).unwrap();
+        assert_eq!(stored.len(), 2, "must dedup near-duplicate and cap at 2 memory_writes/tick");
     }
 }
