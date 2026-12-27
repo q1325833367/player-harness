@@ -12,7 +12,7 @@ use http::Uri;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::brain::{HttpJsonTransport, SlowBrainProvider, SystemCurlTransport};
+use crate::brain::{HttpJsonTransport, KeepAliveHttpTransport, SlowBrainProvider};
 use crate::error::{HarnessError, Result};
 use crate::memory::{
     Commitment, MemoryEntry, MemoryLayer, MemoryScope, PlayerMemoryStore, Provenance,
@@ -81,7 +81,7 @@ impl WebhookContactChannel {
         Self::validate_url_ssrf(&cfg)?;
         Ok(Self {
             cfg,
-            transport: Arc::new(SystemCurlTransport),
+            transport: Arc::new(KeepAliveHttpTransport::new(None)),
             sent_times: Mutex::new(VecDeque::new()),
         })
     }

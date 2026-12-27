@@ -113,7 +113,8 @@ pub(crate) fn should_reset_terminal_reflection(
 }
 
 /// Computes a dynamic post-dispatch settle timeout by summing manifest `estimated_duration_ms`
-/// across accepted actions (+350ms slack), clamped to `[400ms, 15_000ms]`.
+/// across accepted actions (+350ms slack), clamped to `[400ms, 38_000ms]` so long continuous
+/// actions (e.g. 30s timed waits/sprints) finish cleanly without spurious timeout_pending races.
 pub(crate) fn compute_settle_budget_ms(
     manifest: &GameManifest,
     accepted: &[(String, String)],
@@ -131,7 +132,38 @@ pub(crate) fn compute_settle_budget_ms(
                 .saturating_add(150)
         })
         .sum();
-    sum.saturating_add(350).clamp(400, 15_000)
+    sum.saturating_add(350).clamp(400, 38_000)
+}
+
+/// Explicit 3-way turn cadence classification so consecutive failed action turns back off
+/// instead of spinning rapidly against an immutable precondition, while 1st failure retries
+/// promptly at `active_ms` with fresh error feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnCadenceOutcome {
+    /// At least one non-`wait` action completed successfully this turn.
+    Productive,
+    /// Real non-`wait` action(s) were attempted, but none completed (failed/rejected/timed out).
+    ActionFailed,
+    /// No non-`wait` action was attempted (explicit `wait`, empty actions, or slow-brain error).
+    PassiveWait,
+}
+
+/// Computes the post-turn cadence sleep duration before the next `observe()`.
+pub(crate) fn compute_cadence_sleep_ms(
+    outcome: TurnCadenceOutcome,
+    consecutive_fail_turns: u32,
+    active_ms: u64,
+    idle_ms: u64,
+) -> u64 {
+    match outcome {
+        TurnCadenceOutcome::Productive => active_ms,
+        TurnCadenceOutcome::PassiveWait => idle_ms,
+        TurnCadenceOutcome::ActionFailed => match consecutive_fail_turns {
+            0 | 1 => active_ms,
+            2 => 1_500u64.clamp(active_ms, idle_ms),
+            _ => idle_ms,
+        },
+    }
 }
 
 /// Returns true for transient queue/rate rejections (`-32005` / `-32004`) that merit one short retry
@@ -159,7 +191,7 @@ pub(crate) fn is_transient_display_paused_error(err_msg: &str) -> bool {
 pub(crate) fn build_compact_action_specs(manifest: &GameManifest) -> Map<String, Value> {
     let mut out = Map::new();
     for action in &manifest.actions {
-        let short_desc: String = action.description.trim().chars().take(96).collect();
+        let short_desc: String = action.description.trim().chars().take(160).collect();
         let props = action
             .input_schema
             .get("properties")
@@ -177,9 +209,7 @@ pub(crate) fn build_compact_action_specs(manifest: &GameManifest) -> Map<String,
 
         let has_props = props.is_some_and(|p| !p.is_empty());
         if !has_props && req_keys.is_empty() {
-            if !short_desc.is_empty() {
-                out.insert(action.name.clone(), Value::String(short_desc));
-            }
+            out.insert(action.name.clone(), Value::String(short_desc));
             continue;
         }
 
@@ -260,6 +290,37 @@ pub(crate) fn validate_playbook_steps(manifest: &GameManifest, steps: &[Sequence
     })
 }
 
+/// Filters persisted DB playbooks before prompt injection: drops any legacy playbook whose steps
+/// fail current manifest schema validation, and (when `trigger_conditions` declares a `scene` or
+/// `active_scene` string) keeps only playbooks matching the current `active_scene`.
+pub(crate) fn filter_valid_playbooks_for_scene<'a>(
+    manifest: &GameManifest,
+    playbooks: &'a [harness_core::Playbook],
+    active_scene: Option<&str>,
+) -> Vec<&'a harness_core::Playbook> {
+    playbooks
+        .iter()
+        .filter(|p| {
+            if !validate_playbook_steps(manifest, &p.steps) {
+                return false;
+            }
+            if let Some(cur_scene) = active_scene
+                && let Some(trigger_scene) = p
+                    .trigger_conditions
+                    .get("active_scene")
+                    .or_else(|| p.trigger_conditions.get("scene"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                && trigger_scene != cur_scene
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Preserves session resume parameters across multi-attempt plugin reconnects so a transient
 /// failed reconnect retries with bounded exponential backoff instead of dropping into standby.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,6 +353,7 @@ pub(crate) struct SessionKpiAccumulator {
     pub observe_errors: u64,
     pub reconnects: u64,
     pub deliberation_failures: u64,
+    pub deliberations_aborted: u64,
     pub actions_accepted: u64,
     pub actions_completed: u64,
     pub actions_failed: u64,
@@ -313,6 +375,7 @@ impl SessionKpiAccumulator {
                 "observe_errors": self.observe_errors,
                 "reconnects": self.reconnects,
                 "deliberation_failures": self.deliberation_failures,
+                "deliberations_aborted": self.deliberations_aborted,
                 "actions_accepted": self.actions_accepted,
                 "actions_completed": self.actions_completed,
                 "actions_failed": self.actions_failed,
@@ -431,6 +494,21 @@ impl BridgeSignals {
                     .get(h)
                     .is_some_and(|r| r.status == ActionExecutionStatus::Completed)
         })
+    }
+
+    /// Classifies the turn's cadence outcome into `Productive`, `ActionFailed`, or `PassiveWait`.
+    pub fn classify_turn_cadence(
+        &self,
+        accepted: &[(String, String)],
+        rejected_non_wait: usize,
+    ) -> TurnCadenceOutcome {
+        if self.has_completed_non_wait(accepted) {
+            TurnCadenceOutcome::Productive
+        } else if rejected_non_wait > 0 || accepted.iter().any(|(_, name)| name != "wait") {
+            TurnCadenceOutcome::ActionFailed
+        } else {
+            TurnCadenceOutcome::PassiveWait
+        }
     }
 
     pub fn tally_outcomes(&self, accepted: &[(String, String)], kpi: &mut SessionKpiAccumulator) {

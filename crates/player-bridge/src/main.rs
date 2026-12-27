@@ -30,8 +30,9 @@ use harness_core::{
     TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
-    BridgeSignals, ReconnectState, SessionKpiAccumulator, build_compact_action_specs,
-    build_deliberation_query_hint, canonicalize_meta_for_stall_guard, compute_settle_budget_ms,
+    BridgeSignals, ReconnectState, SessionKpiAccumulator, TurnCadenceOutcome,
+    build_compact_action_specs, build_deliberation_query_hint, canonicalize_meta_for_stall_guard,
+    compute_cadence_sleep_ms, compute_settle_budget_ms, filter_valid_playbooks_for_scene,
     is_retryable_act_error, is_transient_display_paused_error, should_reset_terminal_reflection,
     validate_playbook_steps,
 };
@@ -444,6 +445,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
+    let mut consecutive_fail_turns: u32 = 0;
     let mut observe_err_streak: u32 = 0;
     let mut pending_reconnect: Option<ReconnectState> = None;
     let mut reflected_in_terminal_scene = false;
@@ -510,7 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // during settle are NEVER swallowed by `idle_ms` sleeps.
         let tick_obs_event_gen = signals.event_gen.load(Ordering::Acquire);
         let mut action_sig = String::new();
-        let mut did_productive_action = false;
+        let mut turn_outcome = TurnCadenceOutcome::PassiveWait;
         let mut in_terminal_scene = false;
         let mut pending_control: Option<SessionControlCommand> = None;
 
@@ -640,10 +642,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 obj.insert("active_stance".into(), json!(stance));
             }
-            if !active_playbooks.is_empty()
+            let valid_playbooks = filter_valid_playbooks_for_scene(
+                &current.session.manifest,
+                &active_playbooks,
+                active_scene_opt,
+            );
+            if !valid_playbooks.is_empty()
                 && let Some(obj) = trusted_ctx.as_object_mut()
             {
-                let pb_summary: Vec<Value> = active_playbooks
+                let pb_summary: Vec<Value> = valid_playbooks
                     .iter()
                     .map(|p| {
                         json!({
@@ -700,6 +707,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pre_delib_high_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
             let mut accepted_args: Vec<Map<String, Value>> = Vec::new();
+            let mut rejected_non_wait: usize = 0;
             let mut aborted_for_high_event = false;
             let delib_outcome = {
                 let sd_fut = shutdown_notify.notified();
@@ -729,10 +737,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if aborted_for_high_event {
                 let elapsed_ms = delib_started.elapsed().as_millis() as u64;
+                session_kpi.deliberations_aborted += 1;
                 tracing::info!(
                     tick,
                     elapsed_ms,
                     "aborted stale slow-brain deliberation on High-urgency OGAP event; re-observing immediately"
+                );
+                player.telemetry.emit(
+                    &cfg.player_id,
+                    Some(&current.session.session_id),
+                    TelemetryKind::SlowBrainDeliberation,
+                    json!({
+                        "tick": tick,
+                        "latency_ms": elapsed_ms,
+                        "ok": false,
+                        "aborted": true,
+                        "reason": "high_urgency_event",
+                    }),
                 );
                 continue;
             }
@@ -768,6 +789,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "ok": true,
                             "proposed_actions": resp.proposed_actions.len(),
                             "thought_summary": resp.thought_summary,
+                            "prompt_truncated": resp.prompt_truncated,
                             "usage": resp.usage,
                         }),
                     );
@@ -832,6 +854,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             Err(e) => {
+                                if act.action_name != "wait" {
+                                    rejected_non_wait += 1;
+                                }
                                 let detail: String = e.to_string().chars().take(140).collect();
                                 push_recent_outcome(
                                     &mut recent_action_outcomes,
@@ -940,8 +965,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &detail,
                     );
                 }
-                // Productivity signal is true ONLY when >=1 non-wait action actually completed!
-                did_productive_action = signals.has_completed_non_wait(&accepted_handles);
+            }
+            turn_outcome = signals.classify_turn_cadence(&accepted_handles, rejected_non_wait);
+            match turn_outcome {
+                TurnCadenceOutcome::Productive => consecutive_fail_turns = 0,
+                TurnCadenceOutcome::ActionFailed => {
+                    consecutive_fail_turns = consecutive_fail_turns.saturating_add(1);
+                }
+                TurnCadenceOutcome::PassiveWait => {}
             }
 
             let stable_meta =
@@ -1057,6 +1088,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         last_loop_sig.clear();
                         recent_action_outcomes.clear();
                         repeat_count = 0;
+                        consecutive_fail_turns = 0;
                         reflected_in_terminal_scene = false;
                         tracing::info!(game_id = %m.session.manifest.game_id, %reason, "player unmounted cartridge (logged out)");
                     }
@@ -1155,6 +1187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // skip the idle/backoff sleep (keeping a 100ms anti-spin floor) and re-observe immediately!
         if mounted.is_some() && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
             repeat_count = 0;
+            consecutive_fail_turns = 0;
             tracing::info!("event arrived during deliberation/settle; skipping idle sleep");
             if sleep_or_shutdown(Duration::from_millis(100), &shutdown, &shutdown_notify).await {
                 break;
@@ -1177,10 +1210,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             idle_ms
                 .saturating_mul(1u64 << shift)
                 .min(cfg.stall_guard.max_backoff_ms)
-        } else if did_productive_action {
-            active_ms
         } else {
-            idle_ms
+            compute_cadence_sleep_ms(turn_outcome, consecutive_fail_turns, active_ms, idle_ms)
         };
         if sleep_ms > cfg.tick_interval_ms {
             tracing::info!(
@@ -1210,6 +1241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
                 repeat_count = 0;
+                consecutive_fail_turns = 0;
                 tracing::info!("woke immediately on incoming OGAP event");
                 break;
             }
@@ -1220,6 +1252,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = notified => {
                     if signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen {
                         repeat_count = 0;
+                        consecutive_fail_turns = 0;
                         tracing::info!("woke immediately on incoming OGAP event");
                         break;
                     }
@@ -1888,14 +1921,46 @@ mod tests {
             &hs.manifest,
             &[("h1".into(), "move_to".into())],
         );
-        assert!((400..=15_000).contains(&budget_one));
-        let many: Vec<(String, String)> = (0..60)
+        assert!((400..=38_000).contains(&budget_one));
+        let many: Vec<(String, String)> = (0..120)
             .map(|i| (format!("h{i}"), "move_to".into()))
             .collect();
-        assert_eq!(compute_settle_budget_ms(&hs.manifest, &many), 15_000);
+        assert_eq!(compute_settle_budget_ms(&hs.manifest, &many), 38_000);
+
+        // Long 30s action (e.g. timed sprint/wait) gets full settle budget without premature 15s cutoff
+        let mut long_manifest = hs.manifest.clone();
+        long_manifest.actions[0].estimated_duration_ms = Some(30_000);
+        let long_name = long_manifest.actions[0].name.clone();
+        assert_eq!(
+            compute_settle_budget_ms(&long_manifest, &[("h_long".into(), long_name)]),
+            30_500
+        );
+
+        // TurnCadenceOutcome backoff: 1st fail retries quickly, 2nd backs off to 1500ms, 3rd+ hits idle_ms
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::Productive, 0, 300, 3000),
+            300
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::ActionFailed, 1, 300, 3000),
+            300
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::ActionFailed, 2, 300, 3000),
+            1500
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::ActionFailed, 3, 300, 3000),
+            3000
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::PassiveWait, 0, 300, 3000),
+            3000
+        );
 
         let mut kpi = SessionKpiAccumulator {
             ticks: 12,
+            deliberations_aborted: 2,
             actions_accepted: 8,
             actions_completed: 7,
             actions_failed: 1,
@@ -1904,6 +1969,7 @@ mod tests {
         let rc = kpi.build_reflection_context(&hs.manifest);
         assert!(!rc.available_actions.is_empty());
         assert_eq!(rc.session_kpi.as_ref().unwrap()["actions_completed"], 7);
+        assert_eq!(rc.session_kpi.as_ref().unwrap()["deliberations_aborted"], 2);
         kpi.reset_for_next_session();
         assert_eq!(kpi.ticks, 0);
 
@@ -1992,6 +2058,39 @@ mod tests {
             abort_on_event: vec![],
         }];
         assert!(!validate_playbook_steps(&hs.manifest, &bad_extra));
+
+        // 4b) DB playbook injection filter drops schema-toxic legacy playbooks & wrong-scene playbooks
+        let mk_pb = |id: i64, name: &str, trigger: Value, steps: Vec<SequenceStep>| harness_core::Playbook {
+            id,
+            game_id: hs.manifest.game_id.clone(),
+            context_id: "general".into(),
+            name: name.into(),
+            trigger_conditions: trigger,
+            steps,
+            attempts: 1,
+            successes: 1,
+            avg_outcome_score: 0.9,
+            last_causal_note: String::new(),
+            retired: false,
+            updated_at: Utc::now(),
+        };
+        let mut good_args = Map::new();
+        good_args.insert("x".into(), json!(1));
+        good_args.insert("y".into(), json!(2));
+        let good_step = vec![SequenceStep {
+            action_name: "move_to".into(),
+            args: good_args,
+            abort_on_event: vec![],
+        }];
+        let pbs = vec![
+            mk_pb(1, "toxic_schema", json!({"scene": "in_match"}), bad_extra.clone()),
+            mk_pb(2, "wrong_scene", json!({"scene": "lobby"}), good_step.clone()),
+            mk_pb(3, "matching_scene", json!({"scene": "in_match"}), good_step.clone()),
+            mk_pb(4, "scene_agnostic", json!({}), good_step),
+        ];
+        let filtered = filter_valid_playbooks_for_scene(&hs.manifest, &pbs, Some("in_match"));
+        let names: Vec<&str> = filtered.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["matching_scene", "scene_agnostic"]);
 
         // 5) persist_brain_outputs deduplicates similar memory_writes and caps at 2 per tick
         let mem = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));

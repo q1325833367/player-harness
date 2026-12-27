@@ -19,7 +19,7 @@ pub use brain::{
     OpenAiCompatConfig, OpenAiCompatSlowBrain, ProposedAction, ProposedCommitmentWrite,
     ProposedContactUpdate, ProposedMemoryWrite, ProposedPlaybookWrite, RuleMockDecisionBrain,
     SessionControlCommand,
-    SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, SystemCurlTransport, TokenUsage,
+    SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TokenUsage,
     UntrustedSnippet,
 };
 pub use channels::{
