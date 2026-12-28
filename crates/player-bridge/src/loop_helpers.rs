@@ -112,39 +112,53 @@ pub(crate) fn should_reset_terminal_reflection(
     active_scene.is_some_and(|s| active_gameplay_scenes.iter().any(|g| g == s))
 }
 
-/// Computes a dynamic post-dispatch settle timeout by summing manifest `estimated_duration_ms`
-/// across accepted actions (+350ms slack), clamped to `[400ms, 38_000ms]` so long continuous
-/// actions (e.g. 30s timed waits/sprints) finish cleanly without spurious timeout_pending races.
-pub(crate) fn compute_settle_budget_ms(
+/// Args-aware dynamic settle budget: when an accepted action supplies `duration_ms` or `ms`
+/// (e.g., `wait(duration_ms=3000)`), honors `max(manifest.estimated_duration_ms, arg_duration_ms)`
+/// so long explicit waits never report spurious `timeout_pending`.
+pub(crate) fn compute_settle_budget_ms_with_args(
     manifest: &GameManifest,
     accepted: &[(String, String)],
+    accepted_args: &[Map<String, Value>],
 ) -> u64 {
     if accepted.is_empty() {
         return 0;
     }
     let sum: u64 = accepted
         .iter()
-        .map(|(_, action_name)| {
-            manifest
+        .enumerate()
+        .map(|(i, (_, action_name))| {
+            let manifest_est = manifest
                 .action_spec(action_name)
                 .and_then(|s| s.estimated_duration_ms)
-                .unwrap_or(500)
-                .saturating_add(150)
+                .unwrap_or(500);
+            let arg_dur = accepted_args
+                .get(i)
+                .and_then(|m| {
+                    m.get("duration_ms")
+                        .or_else(|| m.get("ms"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or(0);
+            manifest_est.max(arg_dur).saturating_add(150)
         })
         .sum();
     sum.saturating_add(350).clamp(400, 38_000)
 }
 
-/// Explicit 3-way turn cadence classification so consecutive failed action turns back off
-/// instead of spinning rapidly against an immutable precondition, while 1st failure retries
-/// promptly at `active_ms` with fresh error feedback.
+/// Explicit turn cadence classification:
+/// - `Productive`: >=1 non-`wait` action completed -> fast `active_ms`.
+/// - `ExplicitWait`: an explicit `wait` action already slept for its requested duration ->
+///   short re-observe floor (`active_ms.min(400)`), NEVER stacking an extra `idle_ms` sleep.
+/// - `ActionFailed`: non-`wait` action(s) failed/rejected/timed out -> bounded backoff.
+/// - `DeliberationFailed`: Slow Brain call itself timed out / errored -> prompt retry with
+///   bounded backoff, NEVER an immediate `7.5s` passive-idle penalty.
+/// - `PassiveWait`: 0 actions proposed -> relaxed `idle_ms` (instant event wakeup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnCadenceOutcome {
-    /// At least one non-`wait` action completed successfully this turn.
     Productive,
-    /// Real non-`wait` action(s) were attempted, but none completed (failed/rejected/timed out).
+    ExplicitWait,
     ActionFailed,
-    /// No non-`wait` action was attempted (explicit `wait`, empty actions, or slow-brain error).
+    DeliberationFailed,
     PassiveWait,
 }
 
@@ -157,7 +171,13 @@ pub(crate) fn compute_cadence_sleep_ms(
 ) -> u64 {
     match outcome {
         TurnCadenceOutcome::Productive => active_ms,
+        TurnCadenceOutcome::ExplicitWait => active_ms.min(400),
         TurnCadenceOutcome::PassiveWait => idle_ms,
+        TurnCadenceOutcome::DeliberationFailed => match consecutive_fail_turns {
+            0 | 1 => active_ms.min(500),
+            2 => 1_500u64.clamp(active_ms, idle_ms),
+            _ => idle_ms,
+        },
         TurnCadenceOutcome::ActionFailed => match consecutive_fail_turns {
             0 | 1 => active_ms,
             2 => 1_500u64.clamp(active_ms, idle_ms),
@@ -362,14 +382,28 @@ pub(crate) struct SessionKpiAccumulator {
 }
 
 impl SessionKpiAccumulator {
+    #[cfg(test)]
     pub fn build_reflection_context(&self, manifest: &GameManifest) -> ReflectionContext {
+        self.build_reflection_context_for_config(manifest, true)
+    }
+
+    pub fn build_reflection_context_for_config(
+        &self,
+        manifest: &GameManifest,
+        enable_playbooks: bool,
+    ) -> ReflectionContext {
         ReflectionContext {
             available_actions: manifest.actions.iter().map(|a| a.name.clone()).collect(),
-            decision_contexts: manifest
-                .decision_contexts
-                .iter()
-                .map(|c| c.context_id.clone())
-                .collect(),
+            decision_contexts: if enable_playbooks {
+                manifest
+                    .decision_contexts
+                    .iter()
+                    .map(|c| c.context_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            allow_playbooks: enable_playbooks,
             session_kpi: Some(json!({
                 "ticks": self.ticks,
                 "observe_errors": self.observe_errors,
@@ -410,6 +444,7 @@ pub(crate) struct BridgeSignals {
     pub event_gen: Arc<AtomicU64>,
     pub high_urgency_event_gen: Arc<AtomicU64>,
     pub last_event_seq: Arc<AtomicU64>,
+    pub latest_event_phase_epoch: Arc<AtomicU64>,
     pub action_result_notify: Arc<tokio::sync::Notify>,
     pub action_result_gen: Arc<AtomicU64>,
     outcomes: Arc<Mutex<ActionOutcomeLedger>>,
@@ -423,15 +458,37 @@ impl BridgeSignals {
             event_gen: Arc::new(AtomicU64::new(0)),
             high_urgency_event_gen: Arc::new(AtomicU64::new(0)),
             last_event_seq: Arc::new(AtomicU64::new(0)),
+            latest_event_phase_epoch: Arc::new(AtomicU64::new(0)),
             action_result_notify: Arc::new(tokio::sync::Notify::new()),
             action_result_gen: Arc::new(AtomicU64::new(0)),
             outcomes: Arc::new(Mutex::new(ActionOutcomeLedger::default())),
         }
     }
 
+    /// Resets per-session monotonic event watermarks (`latest_event_phase_epoch`, `last_event_seq`)
+    /// whenever mounting a new session / reconnecting after a plugin restart / unmounting a cartridge,
+    /// preventing stale high watermarks from falsely dropping every action in the fresh session.
+    pub fn reset_for_new_session(&self) {
+        self.latest_event_phase_epoch.store(0, Ordering::Release);
+        self.last_event_seq.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub fn record_event(&self, seq: Option<u64>, is_high_urgency: bool) {
+        self.record_event_with_phase_epoch(seq, is_high_urgency, None);
+    }
+
+    pub fn record_event_with_phase_epoch(
+        &self,
+        seq: Option<u64>,
+        is_high_urgency: bool,
+        phase_epoch: Option<u64>,
+    ) {
         if let Some(s) = seq {
             self.last_event_seq.fetch_max(s, Ordering::Release);
+        }
+        if let Some(ep) = phase_epoch {
+            self.latest_event_phase_epoch.fetch_max(ep, Ordering::Release);
         }
         self.event_gen.fetch_add(1, Ordering::Release);
         if is_high_urgency {
@@ -496,16 +553,22 @@ impl BridgeSignals {
         })
     }
 
-    /// Classifies the turn's cadence outcome into `Productive`, `ActionFailed`, or `PassiveWait`.
+    /// Classifies the turn's cadence outcome into `Productive`, `ExplicitWait`, `ActionFailed`,
+    /// `DeliberationFailed`, or `PassiveWait`.
     pub fn classify_turn_cadence(
         &self,
         accepted: &[(String, String)],
         rejected_non_wait: usize,
+        deliberation_failed: bool,
     ) -> TurnCadenceOutcome {
-        if self.has_completed_non_wait(accepted) {
+        if deliberation_failed {
+            TurnCadenceOutcome::DeliberationFailed
+        } else if self.has_completed_non_wait(accepted) {
             TurnCadenceOutcome::Productive
         } else if rejected_non_wait > 0 || accepted.iter().any(|(_, name)| name != "wait") {
             TurnCadenceOutcome::ActionFailed
+        } else if accepted.iter().any(|(_, name)| name == "wait") {
+            TurnCadenceOutcome::ExplicitWait
         } else {
             TurnCadenceOutcome::PassiveWait
         }

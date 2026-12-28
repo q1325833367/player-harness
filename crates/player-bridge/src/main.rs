@@ -20,19 +20,19 @@ use harness_core::ogap::{
     OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
-    CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig, CliRpcSlowBrain,
-    CliSubprocessConfig, CliSubprocessSlowBrain, DecisionBrainProvider, DecisionCandidate, DecisionQuery,
-    DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE, FallbackSlowBrain, HttpDecisionsConfig,
-    HttpDecisionsProvider, InMemoryTelemetrySink, JsonlTelemetrySink, MemoryLayer, MemoryScope,
-    MockSlowBrain, MultiChannelRouter, OpenAiCompatConfig, OpenAiCompatSlowBrain,
-    PlayerMemoryStore, PlayerRuntime, Provenance, RiskGovernorConfig, SessionControlCommand,
-    SessionRuntime, SlowBrainProvider, SlowBrainRequest, SlowBrainResponse, TelemetryKind,
-    TelemetrySink, TokenUsage, UntrustedSnippet,
+    CancelToken, CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig,
+    CliRpcSlowBrain, CliSubprocessConfig, CliSubprocessSlowBrain, DecisionBrainProvider,
+    DecisionCandidate, DecisionQuery, DisabledDecisionBrain, ESCALATE_UNKNOWN_CANDIDATE,
+    FallbackSlowBrain, HttpDecisionsConfig, HttpDecisionsProvider, InMemoryTelemetrySink,
+    JsonlTelemetrySink, MemoryLayer, MemoryScope, MockSlowBrain, MultiChannelRouter,
+    OpenAiCompatConfig, OpenAiCompatSlowBrain, PlayerMemoryStore, PlayerRuntime, Provenance,
+    RiskGovernorConfig, SessionControlCommand, SessionRuntime, SlowBrainProvider, SlowBrainRequest,
+    SlowBrainResponse, TelemetryKind, TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
     BridgeSignals, ReconnectState, SessionKpiAccumulator, TurnCadenceOutcome,
     build_compact_action_specs, build_deliberation_query_hint, canonicalize_meta_for_stall_guard,
-    compute_cadence_sleep_ms, compute_settle_budget_ms, filter_valid_playbooks_for_scene,
+    compute_cadence_sleep_ms, compute_settle_budget_ms_with_args, filter_valid_playbooks_for_scene,
     is_retryable_act_error, is_transient_display_paused_error, should_reset_terminal_reflection,
     validate_playbook_steps,
 };
@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SlowBrainSpec {
     CliSubprocess(CliSubprocessConfig),
@@ -116,6 +116,7 @@ fn default_max_backoff_ms() -> u64 {
 fn default_ignore_volatile_keys() -> Vec<String> {
     vec![
         "countdown_sec".into(),
+        "window_remaining_ms".into(),
         "timestamp".into(),
         "frame_seq".into(),
         "captured_at".into(),
@@ -187,6 +188,10 @@ struct PlayerBridgeConfig {
     /// Optional `game_id` from `cartridges` to mount immediately on startup.
     #[serde(default)]
     initial_game_id: Option<String>,
+    /// Opt-in flag for learned Playbook recall & writes (disabled by default to avoid
+    /// injecting empty/stale playbook scaffolding when Playbooks are unused).
+    #[serde(default)]
+    enable_playbooks: bool,
 }
 
 fn default_tick_ms() -> u64 {
@@ -308,7 +313,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(proxy = %p, "configured outbound proxy for brain providers");
     }
 
-    let primary_slow = build_slow_brain(cfg.slow_brain, resolved_proxy.as_deref());
+    let primary_slow = build_slow_brain(cfg.slow_brain.clone(), resolved_proxy.as_deref());
+    let reflection_slow = build_slow_brain(cfg.slow_brain, resolved_proxy.as_deref());
     let slow_brain: Arc<dyn SlowBrainProvider> = match cfg.slow_brain_fallback {
         Some(fb) => Arc::new(FallbackSlowBrain::new(
             primary_slow,
@@ -343,10 +349,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         resolved_proxy.clone(),
     );
 
-    let player = PlayerRuntime::new(
+    let player = PlayerRuntime::new_with_reflection_brain(
         cfg.player_id.clone(),
         Arc::new(Mutex::new(memory)),
         slow_brain.clone(),
+        reflection_slow,
         telemetry,
         contact,
     );
@@ -582,6 +589,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .trusted_meta
                 .get("active_scene")
                 .and_then(Value::as_str);
+            let active_mode_opt = obs
+                .trusted_meta
+                .get("game_mode")
+                .and_then(Value::as_str);
+            let obs_phase_epoch = obs
+                .trusted_meta
+                .get("phase_epoch")
+                .and_then(Value::as_u64);
+            let obs_window_remaining_ms = obs
+                .trusted_meta
+                .get("window_remaining_ms")
+                .and_then(Value::as_u64);
+            if let Some(ep) = obs_phase_epoch {
+                signals
+                    .latest_event_phase_epoch
+                    .fetch_max(ep, Ordering::Release);
+            }
             in_terminal_scene = active_scene_opt
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
             if in_terminal_scene {
@@ -603,17 +627,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mem = player.memory.lock().expect("memory lock");
                 let query_hint = build_deliberation_query_hint(&obs, current_stance.as_deref());
                 let mems = mem
-                    .recall_for_deliberation_layered(
+                    .recall_for_deliberation_filtered(
                         &query_hint,
                         Some(&current.session.manifest.game_id),
+                        active_scene_opt,
+                        active_mode_opt,
                         32,
                         4,
                         4,
                     )
                     .unwrap_or_default();
-                let pbs = mem
-                    .list_active_playbooks_for_game(&current.session.manifest.game_id, 4)
-                    .unwrap_or_default();
+                let pbs = if cfg.enable_playbooks {
+                    mem.list_active_playbooks_for_game(&current.session.manifest.game_id, 4)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 (mems, pbs)
             };
 
@@ -705,9 +734,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let delib_started = Instant::now();
             let pre_delib_high_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
+            let slow_turn_owner = format!("slow_turn_{tick}");
+            // Hold SlowOverride across the entire deliberation + action dispatch + settle window
+            // so Fast Brain frames can never steal or preempt an in-flight Slow Brain turn.
+            current
+                .session
+                .begin_slow_turn_override(slow_turn_owner.clone(), 45_000)
+                .await;
             let mut accepted_handles: Vec<(String, String)> = Vec::new();
             let mut accepted_args: Vec<Map<String, Value>> = Vec::new();
             let mut rejected_non_wait: usize = 0;
+            let mut deliberation_failed = false;
             let mut aborted_for_high_event = false;
             let delib_outcome = if shutdown.load(Ordering::Acquire) {
                 None
@@ -715,14 +752,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 aborted_for_high_event = true;
                 None
             } else {
-                // Cooperative cancellation relay: forwards High-urgency OGAP events or shutdown
-                // into `deliberate_cancellable` so persistent RPC workers issue in-band `abort`
-                // (~1ms) instead of killing and cold-restarting the worker process!
-                let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                // Level-triggered CancelToken relay: forwards High-urgency OGAP events or shutdown
+                // into `deliberate_cancellable` with ZERO lost wakeups so persistent RPC workers
+                // issue in-band `abort` (~1ms) instead of hanging or killing the worker process.
+                let cancel_token = CancelToken::new();
                 let high_triggered = Arc::new(AtomicBool::new(false));
                 let relay_done = Arc::new(AtomicBool::new(false));
                 let relay_handle = {
-                    let cn = cancel_notify.clone();
+                    let ct = cancel_token.clone();
                     let ht = high_triggered.clone();
                     let rd = relay_done.clone();
                     let sd = shutdown.clone();
@@ -737,32 +774,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sd_fut.as_mut().enable();
                         hi_fut.as_mut().enable();
                         if sd.load(Ordering::Acquire) {
-                            cn.notify_waiters();
+                            ct.cancel();
                             return;
                         }
                         if hgen.load(Ordering::Acquire) != pre_delib_high_gen {
                             ht.store(true, Ordering::Release);
-                            cn.notify_waiters();
+                            ct.cancel();
                             return;
                         }
                         tokio::select! {
                             biased;
                             _ = &mut sd_fut => {
                                 if !rd.load(Ordering::Acquire) {
-                                    cn.notify_waiters();
+                                    ct.cancel();
                                 }
                             }
                             _ = &mut hi_fut => {
                                 if !rd.load(Ordering::Acquire) {
                                     ht.store(true, Ordering::Release);
-                                    cn.notify_waiters();
+                                    ct.cancel();
                                 }
                             }
                         }
                     })
                 };
                 let res = slow_brain
-                    .deliberate_cancellable(&req, Some(cancel_notify.as_ref()))
+                    .deliberate_cancellable(&req, Some(&cancel_token))
                     .await;
                 relay_done.store(true, Ordering::Release);
                 relay_handle.abort();
@@ -780,6 +817,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             if aborted_for_high_event {
+                current
+                    .session
+                    .end_slow_turn_override(&slow_turn_owner)
+                    .await;
                 let elapsed_ms = delib_started.elapsed().as_millis() as u64;
                 session_kpi.deliberations_aborted += 1;
                 tracing::info!(
@@ -802,6 +843,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
             let Some(delib_res) = delib_outcome else {
+                current
+                    .session
+                    .end_slow_turn_override(&slow_turn_owner)
+                    .await;
                 break;
             };
             match delib_res {
@@ -847,24 +892,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .await;
                         }
                     }
-                    persist_brain_outputs(
+                    persist_brain_outputs_with_opts(
                         &player,
                         &current.session.manifest.game_id,
                         Some(&current.session.manifest),
                         &resp,
                         prompt_tainted,
+                        cfg.enable_playbooks,
                     );
+
+                    // Pre-dispatch freshness gate: drop stale plans if a coarse phase/scene/modal
+                    // transition occurred or the action window deadline already elapsed while
+                    // deliberating (prevents 25s-old prep moves from colliding with combat).
+                    let phase_epoch_stale = obs_phase_epoch.is_some_and(|ep| {
+                        signals.latest_event_phase_epoch.load(Ordering::Acquire) > ep
+                    });
+                    let window_expired = obs_window_remaining_ms
+                        .is_some_and(|rem| rem > 0 && delib_ms >= rem);
+                    if !resp.proposed_actions.is_empty() && (phase_epoch_stale || window_expired) {
+                        let drop_reason = if phase_epoch_stale {
+                            "stale_plan_dropped_phase_epoch"
+                        } else {
+                            "stale_plan_dropped_window_deadline"
+                        };
+                        tracing::info!(
+                            tick,
+                            delib_ms,
+                            obs_phase_epoch = ?obs_phase_epoch,
+                            latest_phase_epoch = signals.latest_event_phase_epoch.load(Ordering::Acquire),
+                            obs_window_remaining_ms = ?obs_window_remaining_ms,
+                            dropped_actions = resp.proposed_actions.len(),
+                            reason = drop_reason,
+                            "dropping expired slow-brain action batch before dispatch; re-observing"
+                        );
+                        player.telemetry.emit(
+                            &cfg.player_id,
+                            Some(&current.session.session_id),
+                            TelemetryKind::Event,
+                            json!({
+                                "kind": drop_reason,
+                                "tick": tick,
+                                "delib_ms": delib_ms,
+                                "dropped_actions": resp.proposed_actions.len(),
+                            }),
+                        );
+                        current
+                            .session
+                            .end_slow_turn_override(&slow_turn_owner)
+                            .await;
+                        // Anti-spin floor: never zero-sleep loop on consecutive stale drops.
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        continue;
+                    }
+
                     for act in resp.proposed_actions {
                         action_sig.push_str(&act.action_name);
                         action_sig.push(';');
                         let trace_id = format!("pb_{}", Uuid::new_v4().simple());
                         let mut attempt_res = current
                             .session
-                            .execute_slow_action_with_context(
+                            .execute_slow_action_guarded(
                                 trace_id.clone(),
                                 act.action_name.clone(),
                                 act.args.clone(),
                                 None,
+                                obs_phase_epoch,
                                 prompt_tainted,
                             )
                             .await;
@@ -875,11 +967,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             tokio::time::sleep(Duration::from_millis(220)).await;
                             attempt_res = current
                                 .session
-                                .execute_slow_action_with_context(
+                                .execute_slow_action_guarded(
                                     trace_id,
                                     act.action_name.clone(),
                                     act.args.clone(),
                                     None,
+                                    obs_phase_epoch,
                                     prompt_tainted,
                                 )
                                 .await;
@@ -915,12 +1008,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     error = %e,
                                     "slow-brain action rejected"
                                 );
+                                // If the plugin rejected on coarse phase_epoch mismatch, abort
+                                // remaining stale steps in this batch immediately.
+                                if detail.contains("phase_epoch") {
+                                    break;
+                                }
                             }
                         }
                     }
                     pending_control = resp.session_control;
                 }
                 Err(e) => {
+                    deliberation_failed = true;
                     session_kpi.deliberation_failures += 1;
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
                     tracing::warn!(tick, latency_ms = delib_ms, error = %e, "slow-brain deliberation failed");
@@ -938,15 +1037,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // Dynamic settle wait: track exact accepted handles up to summed manifest duration
-            // (clamped [400ms, 15000ms]), breaking early ONLY if a NEW High-urgency event arrives
-            // AFTER actions were dispatched (never on a stale event from during deliberation, which
-            // previously broke settle 0.01ms after `pick_modal_0` was accepted and double-clicked it).
+            // Dynamic settle wait: track exact accepted handles up to summed manifest/arg duration
+            // (clamped [400ms, 38000ms]), breaking early ONLY if a NEW High-urgency event arrives
+            // AFTER actions were dispatched.
             if !accepted_handles.is_empty() {
                 let post_act_high_event_gen =
                     signals.high_urgency_event_gen.load(Ordering::Acquire);
-                let budget_ms =
-                    compute_settle_budget_ms(&current.session.manifest, &accepted_handles);
+                let budget_ms = compute_settle_budget_ms_with_args(
+                    &current.session.manifest,
+                    &accepted_handles,
+                    &accepted_args,
+                );
+                // Renew SlowOverride TTL to comfortably cover the settle budget even after a
+                // long deliberation + transient retry.
+                current
+                    .session
+                    .begin_slow_turn_override(
+                        slow_turn_owner.clone(),
+                        (budget_ms as i64).saturating_add(5_000),
+                    )
+                    .await;
                 let settle_deadline =
                     tokio::time::Instant::now() + Duration::from_millis(budget_ms);
                 while !signals.all_handles_settled(&accepted_handles) {
@@ -1010,10 +1120,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            turn_outcome = signals.classify_turn_cadence(&accepted_handles, rejected_non_wait);
+            current
+                .session
+                .end_slow_turn_override(&slow_turn_owner)
+                .await;
+            turn_outcome = signals.classify_turn_cadence(
+                &accepted_handles,
+                rejected_non_wait,
+                deliberation_failed,
+            );
             match turn_outcome {
-                TurnCadenceOutcome::Productive => consecutive_fail_turns = 0,
-                TurnCadenceOutcome::ActionFailed => {
+                TurnCadenceOutcome::Productive | TurnCadenceOutcome::ExplicitWait => {
+                    consecutive_fail_turns = 0;
+                }
+                TurnCadenceOutcome::ActionFailed | TurnCadenceOutcome::DeliberationFailed => {
                     consecutive_fail_turns = consecutive_fail_turns.saturating_add(1);
                 }
                 TurnCadenceOutcome::PassiveWait => {}
@@ -1127,6 +1247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(m) = mounted.take() {
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
+                        signals.reset_for_new_session();
                         mounted_entry = None;
                         pending_reconnect = None;
                         last_loop_sig.clear();
@@ -1207,9 +1328,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if in_terminal_scene {
                 reflected_in_terminal_scene = true;
             }
-            let refl_ctx = mounted
-                .as_ref()
-                .map(|m| session_kpi.build_reflection_context(&m.session.manifest));
+            let refl_ctx = mounted.as_ref().map(|m| {
+                session_kpi
+                    .build_reflection_context_for_config(&m.session.manifest, cfg.enable_playbooks)
+            });
             let p_clone = player.clone();
             let flag = consolidating.clone();
             tokio::spawn(async move {
@@ -1317,7 +1439,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             && !shutdown.load(Ordering::Acquire)
             && !consolidating.load(Ordering::Acquire)
         {
-            let refl_ctx = session_kpi.build_reflection_context(&m.session.manifest);
+            let refl_ctx = session_kpi
+                .build_reflection_context_for_config(&m.session.manifest, cfg.enable_playbooks);
             let _ = player
                 .run_reflective_consolidation_with_context(20, Some(&refl_ctx))
                 .await;
@@ -1412,6 +1535,7 @@ async fn mount_cartridge_entry(
             .map_err(|e| format!("ws plugin connect failed: {} ({})", e.message, e.code))?
     };
 
+    signals.reset_for_new_session();
     let session = SessionRuntime::connect_with_resume(
         player,
         plugin.clone(),
@@ -1423,7 +1547,7 @@ async fn mount_cartridge_entry(
     )
     .await?;
     session
-        .set_escalation_wakeup(signals.event_wakeup.clone())
+        .set_escalation_wakeup_with_gen(signals.event_wakeup.clone(), signals.event_gen.clone())
         .await;
     tracing::info!(
         player_id = %session.player.player_id,
@@ -1446,7 +1570,12 @@ async fn mount_cartridge_entry(
                                 .get("urgency")
                                 .and_then(Value::as_str)
                                 .is_some_and(|u| u.eq_ignore_ascii_case("high"));
-                            signals.record_event(seq, is_high);
+                            let phase_epoch = notif
+                                .params
+                                .get("trusted_meta")
+                                .and_then(|tm| tm.get("phase_epoch"))
+                                .and_then(Value::as_u64);
+                            signals.record_event_with_phase_epoch(seq, is_high, phase_epoch);
                             session_bg.player.telemetry.emit(
                                 &session_bg.player.player_id,
                                 Some(&session_bg.session_id),
@@ -1552,12 +1681,24 @@ fn push_recent_outcome(
     }
 }
 
+#[allow(dead_code)]
 fn persist_brain_outputs(
     player: &PlayerRuntime,
     default_game: &str,
     manifest: Option<&harness_core::ogap::GameManifest>,
     resp: &SlowBrainResponse,
     prompt_tainted: bool,
+) {
+    persist_brain_outputs_with_opts(player, default_game, manifest, resp, prompt_tainted, true);
+}
+
+fn persist_brain_outputs_with_opts(
+    player: &PlayerRuntime,
+    default_game: &str,
+    manifest: Option<&harness_core::ogap::GameManifest>,
+    resp: &SlowBrainResponse,
+    prompt_tainted: bool,
+    enable_playbooks: bool,
 ) {
     if let Ok(mem) = player.memory.lock() {
         let write_prov = if prompt_tainted {
@@ -1599,7 +1740,7 @@ fn persist_brain_outputs(
                 saved_mem_count += 1;
             }
         }
-        if !prompt_tainted && default_game != "global" {
+        if enable_playbooks && !prompt_tainted && default_game != "global" {
             for pb in &resp.playbook_writes {
                 // Strictly lock playbook target to the currently mounted `default_game`
                 // and require EVERY step to exist in the manifest with `RiskTier::Normal`
@@ -1977,31 +2118,53 @@ mod tests {
             })
             .await
             .unwrap();
-        let budget_empty = compute_settle_budget_ms(&hs.manifest, &[]);
+        let budget_empty = compute_settle_budget_ms_with_args(&hs.manifest, &[], &[]);
         assert_eq!(budget_empty, 0);
-        let budget_one = compute_settle_budget_ms(
+        let budget_one = compute_settle_budget_ms_with_args(
             &hs.manifest,
             &[("h1".into(), "move_to".into())],
+            &[],
         );
         assert!((400..=38_000).contains(&budget_one));
+        // Args duration_ms overrides short manifest estimate (fixes 23/24 wait false timeout_pending)
+        let mut wait_args = Map::new();
+        wait_args.insert("duration_ms".into(), json!(3000));
+        let budget_wait = compute_settle_budget_ms_with_args(
+            &hs.manifest,
+            &[("h_w".into(), "wait".into())],
+            &[wait_args],
+        );
+        assert_eq!(budget_wait, 3500);
         let many: Vec<(String, String)> = (0..120)
             .map(|i| (format!("h{i}"), "move_to".into()))
             .collect();
-        assert_eq!(compute_settle_budget_ms(&hs.manifest, &many), 38_000);
+        assert_eq!(compute_settle_budget_ms_with_args(&hs.manifest, &many, &[]), 38_000);
 
         // Long 30s action (e.g. timed sprint/wait) gets full settle budget without premature 15s cutoff
         let mut long_manifest = hs.manifest.clone();
         long_manifest.actions[0].estimated_duration_ms = Some(30_000);
         let long_name = long_manifest.actions[0].name.clone();
         assert_eq!(
-            compute_settle_budget_ms(&long_manifest, &[("h_long".into(), long_name)]),
+            compute_settle_budget_ms_with_args(&long_manifest, &[("h_long".into(), long_name)], &[]),
             30_500
         );
 
-        // TurnCadenceOutcome backoff: 1st fail retries quickly, 2nd backs off to 1500ms, 3rd+ hits idle_ms
+        // TurnCadenceOutcome backoff: ExplicitWait never stacks idle_ms; DeliberationFailed retries promptly
         assert_eq!(
             compute_cadence_sleep_ms(TurnCadenceOutcome::Productive, 0, 300, 3000),
             300
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::ExplicitWait, 0, 700, 7500),
+            400
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::DeliberationFailed, 1, 700, 7500),
+            500
+        );
+        assert_eq!(
+            compute_cadence_sleep_ms(TurnCadenceOutcome::DeliberationFailed, 2, 700, 7500),
+            1500
         );
         assert_eq!(
             compute_cadence_sleep_ms(TurnCadenceOutcome::ActionFailed, 1, 300, 3000),
@@ -2196,5 +2359,31 @@ mod tests {
         persist_brain_outputs(&player, &hs.manifest.game_id, Some(&hs.manifest), &resp, false);
         let stored = mem.lock().unwrap().list_recent_memories(10).unwrap();
         assert_eq!(stored.len(), 2, "must dedup near-duplicate and cap at 2 memory_writes/tick");
+
+        // 6) DEF-1: BridgeSignals::reset_for_new_session clears high phase_epoch & seq watermarks
+        //    so reconnecting to a restarted plugin (phase_epoch=1) never triggers permanent stale drops!
+        let sigs = BridgeSignals::new();
+        sigs.record_event_with_phase_epoch(Some(99), true, Some(42));
+        assert_eq!(sigs.latest_event_phase_epoch.load(Ordering::Acquire), 42);
+        assert_eq!(sigs.last_event_seq.load(Ordering::Acquire), 99);
+        sigs.reset_for_new_session();
+        assert_eq!(sigs.latest_event_phase_epoch.load(Ordering::Acquire), 0);
+        assert_eq!(sigs.last_event_seq.load(Ordering::Acquire), 0);
+        sigs.record_event_with_phase_epoch(Some(1), false, Some(1));
+        assert!(
+            sigs.latest_event_phase_epoch.load(Ordering::Acquire) <= 1,
+            "fresh session epoch 1 must not be considered stale after reset_for_new_session"
+        );
+
+        // 7) DEF-3 + sibling: build_reflection_context_for_config(false) disables playbooks cleanly
+        //    and default_ignore_volatile_keys excludes window_remaining_ms from StallGuard!
+        let rc_off = SessionKpiAccumulator::default()
+            .build_reflection_context_for_config(&hs.manifest, false);
+        assert!(!rc_off.allow_playbooks);
+        assert!(rc_off.decision_contexts.is_empty());
+        assert!(
+            default_ignore_volatile_keys().iter().any(|k| k == "window_remaining_ms"),
+            "window_remaining_ms must be ignored by StallGuard signature"
+        );
     }
 }

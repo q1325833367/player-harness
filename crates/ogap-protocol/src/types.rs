@@ -347,6 +347,11 @@ pub struct ActParams {
     pub args: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_state_version: Option<u64>,
+    /// Optional coarse-grained phase/scene epoch guard that only increments on scene, stage,
+    /// phase, or modal transitions (never on individual action completions), allowing multi-action
+    /// batches to execute safely while rejecting plans that went stale across a phase boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_phase_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_steps: Option<Vec<SequenceStep>>,
 }

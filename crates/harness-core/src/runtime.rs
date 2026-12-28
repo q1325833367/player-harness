@@ -224,9 +224,13 @@ impl ExternalContactChannel for InMemoryContactChannel {
 
 // ======================== Always-On PlayerRuntime (M2 + M3) ========================
 
+fn default_true() -> bool {
+    true
+}
+
 /// Optional generic session metadata supplied to post-session reflective consolidation so the
 /// Slow Brain synthesizes manifest-valid Playbooks and KPI-grounded lessons.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReflectionContext {
     #[serde(default)]
     pub available_actions: Vec<String>,
@@ -234,6 +238,21 @@ pub struct ReflectionContext {
     pub decision_contexts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_kpi: Option<serde_json::Value>,
+    /// Code-level gate for synthesizing/persisting SQLite `playbooks` during reflection
+    /// (defaults to `true` for backwards compatibility; set `false` when playbooks are disabled).
+    #[serde(default = "default_true")]
+    pub allow_playbooks: bool,
+}
+
+impl Default for ReflectionContext {
+    fn default() -> Self {
+        Self {
+            available_actions: Vec::new(),
+            decision_contexts: Vec::new(),
+            session_kpi: None,
+            allow_playbooks: true,
+        }
+    }
 }
 
 /// Always-on autonomous player lifecycle container (survives across games and offline periods).
@@ -241,6 +260,9 @@ pub struct PlayerRuntime {
     pub player_id: String,
     pub memory: Arc<Mutex<PlayerMemoryStore>>,
     pub slow_brain: Arc<dyn SlowBrainProvider>,
+    /// Optional dedicated SlowBrain provider for background reflective consolidation so
+    /// post-session reflection never contends on the main loop's stateful RPC worker mutex.
+    pub reflection_brain: Option<Arc<dyn SlowBrainProvider>>,
     pub telemetry: Arc<dyn TelemetrySink>,
     pub contact_channel: Arc<dyn ExternalContactChannel>,
 }
@@ -257,6 +279,25 @@ impl PlayerRuntime {
             player_id: player_id.into(),
             memory,
             slow_brain,
+            reflection_brain: None,
+            telemetry,
+            contact_channel,
+        })
+    }
+
+    pub fn new_with_reflection_brain(
+        player_id: impl Into<String>,
+        memory: Arc<Mutex<PlayerMemoryStore>>,
+        slow_brain: Arc<dyn SlowBrainProvider>,
+        reflection_brain: Arc<dyn SlowBrainProvider>,
+        telemetry: Arc<dyn TelemetrySink>,
+        contact_channel: Arc<dyn ExternalContactChannel>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            player_id: player_id.into(),
+            memory,
+            slow_brain,
+            reflection_brain: Some(reflection_brain),
             telemetry,
             contact_channel,
         })
@@ -430,11 +471,19 @@ impl PlayerRuntime {
                             })
                         })
                         .collect();
+                    let allow_playbooks = reflection_ctx.is_none_or(|rc| rc.allow_playbooks);
+                    let has_decision_ctx = allow_playbooks
+                        && reflection_ctx.is_some_and(|rc| !rc.decision_contexts.is_empty());
+                    let instruction = if has_decision_ctx {
+                        "Distill the objective match outcomes and episodic events into 1-3 concise, reusable tactical principles in `thought_summary` (ignoring transient infrastructure timeouts/aborts/reconnects; optionally emit `playbook_writes` using ONLY actions in `available_actions` and contexts in `decision_contexts`). Return empty `proposed_actions`."
+                    } else {
+                        "Distill the objective match outcomes and episodic events into 1-3 concise, reusable tactical principles in `thought_summary` (strictly ignore transient infrastructure timeouts, aborts, or reconnect errors — do not turn infra failures into gameplay rules). Return empty `proposed_actions` and empty `playbook_writes`."
+                    };
                     let mut ctx_obj = json!({
                         "mode": "post_session_reflection",
                         "game_id": game_id,
                         "episodic_events": event_items,
-                        "instruction": "Distill the episodic events into 1-3 concrete, reusable tactical lessons in `thought_summary` (and optionally reusable `playbook_writes` using ONLY actions in `available_actions` and contexts in `decision_contexts`). Return empty `proposed_actions`."
+                        "instruction": instruction
                     });
                     let mut avail_actions = Vec::new();
                     if let Some(rc) = reflection_ctx
@@ -459,7 +508,11 @@ impl PlayerRuntime {
                         player_foundation: None,
                         image_refs: vec![],
                     };
-                    match self.slow_brain.deliberate(&req).await {
+                    let brain_for_reflection = self
+                        .reflection_brain
+                        .as_ref()
+                        .unwrap_or(&self.slow_brain);
+                    match brain_for_reflection.deliberate(&req).await {
                         Ok(resp) if !resp.thought_summary.trim().is_empty() => (
                             format!("[Reflection] {}", resp.thought_summary.trim()),
                             resp.playbook_writes,
@@ -471,6 +524,7 @@ impl PlayerRuntime {
                 };
 
             let scope = MemoryScope::from_db(&scope_db);
+            let stored_imp = max_imp.clamp(0.5, 0.75);
             let (new_id, saved_playbooks) = {
                 let mem = self
                     .memory
@@ -483,10 +537,12 @@ impl PlayerRuntime {
                     merged_prov,
                     &entities,
                     &distilled_content,
-                    max_imp.max(0.75),
+                    stored_imp,
                 )?;
                 let mut pb_saved = 0usize;
-                let allow_playbook_scope = merged_prov != Provenance::ExternalUntrusted
+                let allow_playbooks_cfg = reflection_ctx.is_none_or(|rc| rc.allow_playbooks);
+                let allow_playbook_scope = allow_playbooks_cfg
+                    && merged_prov != Provenance::ExternalUntrusted
                     && scope != MemoryScope::Global
                     && !game_id.trim().is_empty()
                     && game_id != "global";
@@ -527,7 +583,7 @@ impl PlayerRuntime {
                 provenance: merged_prov,
                 entities,
                 content: distilled_content,
-                importance: max_imp.max(0.75),
+                importance: stored_imp,
                 consolidated: true,
                 created_at: Utc::now(),
             };
@@ -876,12 +932,18 @@ mod tests {
             available_actions: vec!["move_to".into(), "cast_skill".into()],
             decision_contexts: vec!["combat".into()],
             session_kpi: Some(json!({ "actions_completed": 12 })),
+            allow_playbooks: true,
         };
         let created = rt
             .run_reflective_consolidation_with_context(10, Some(&rc))
             .await
             .unwrap();
         assert_eq!(created.len(), 1);
+        assert!(
+            (created[0].importance - 0.7).abs() < 1e-6,
+            "returned reflection importance must match stored_imp (0.70 <= 0.75), got {}",
+            created[0].importance
+        );
         assert_eq!(
             *brain.seen_actions.lock().unwrap(),
             vec!["move_to".to_string(), "cast_skill".to_string()]
@@ -889,5 +951,73 @@ mod tests {
         let ctx = brain.seen_ctx.lock().unwrap().clone().unwrap();
         assert_eq!(ctx["decision_contexts"], json!(["combat"]));
         assert_eq!(ctx["session_kpi"]["actions_completed"], 12);
+
+        // DEF-3: When `allow_playbooks == false`, even if the Slow Brain still emits
+        // `playbook_writes`, ZERO playbooks may be written to SQLite, and high episodic importance
+        // (0.95) must clamp to <= 0.75 in BOTH SQLite and returned `MemoryEntry`!
+        struct PlaybookEmittingBrain;
+        #[async_trait::async_trait]
+        impl SlowBrainProvider for PlaybookEmittingBrain {
+            async fn deliberate(
+                &self,
+                _req: &crate::brain::SlowBrainRequest,
+            ) -> Result<SlowBrainResponse> {
+                Ok(SlowBrainResponse {
+                    thought_summary: "Stay disciplined on economy.".into(),
+                    playbook_writes: vec![crate::brain::ProposedPlaybookWrite {
+                        game_id: "sim_game".into(),
+                        context_id: "combat".into(),
+                        name: "should_be_blocked".into(),
+                        trigger_conditions: json!({}),
+                        steps: vec![ogap_protocol::SequenceStep {
+                            action_name: "move_to".into(),
+                            args: serde_json::Map::new(),
+                            abort_on_event: vec![],
+                        }],
+                    }],
+                    ..Default::default()
+                })
+            }
+        }
+        let mem2 = Arc::new(Mutex::new(PlayerMemoryStore::open_in_memory().unwrap()));
+        mem2.lock()
+            .unwrap()
+            .save_memory_scoped(
+                MemoryScope::Game("sim_game".into()),
+                "sim_game",
+                MemoryLayer::Episodic,
+                Provenance::SelfObservation,
+                "round_end",
+                "match finished with high importance",
+                0.95,
+            )
+            .unwrap();
+        let rt2 = PlayerRuntime::new(
+            "p_no_pb",
+            mem2,
+            Arc::new(PlaybookEmittingBrain),
+            InMemoryTelemetrySink::new(),
+            InMemoryContactChannel::new(4),
+        );
+        let rc_disabled = ReflectionContext {
+            available_actions: vec!["move_to".into()],
+            decision_contexts: vec![],
+            session_kpi: None,
+            allow_playbooks: false,
+        };
+        let created2 = rt2
+            .run_reflective_consolidation_with_context(10, Some(&rc_disabled))
+            .await
+            .unwrap();
+        assert_eq!(created2.len(), 1);
+        assert!((created2[0].importance - 0.75).abs() < 1e-6);
+        let mem_guard = rt2.memory.lock().unwrap();
+        let stored = mem_guard.list_reflection_memories_scoped(Some("sim_game"), 5).unwrap();
+        assert!((stored[0].importance - 0.75).abs() < 1e-6);
+        let pbs = mem_guard.list_active_playbooks_for_game("sim_game", 10).unwrap();
+        assert!(
+            pbs.is_empty(),
+            "DEF-3: allow_playbooks=false must block SQLite playbook writes even if LLM emits them"
+        );
     }
 }

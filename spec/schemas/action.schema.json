@@ -13,6 +13,7 @@
         "action_name": { "type": "string" },
         "args": { "type": "object" },
         "expected_state_version": { "type": "integer", "minimum": 0 },
+        "expected_phase_epoch": { "type": "integer", "minimum": 0 },
         "sequence_steps": {
           "type": "array",
           "items": {

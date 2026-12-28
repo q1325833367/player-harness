@@ -171,6 +171,48 @@ pub struct Playbook {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Game-agnostic entity tag filter supporting optional `scene:<name>` and `mode:<name>` scopes
+/// inside a memory row's comma/whitespace-separated `entities` string.
+pub(crate) fn entities_matches_scene_and_mode(
+    entities: &str,
+    active_scene: Option<&str>,
+    active_mode: Option<&str>,
+) -> bool {
+    let mut scene_tags: Vec<&str> = Vec::new();
+    let mut mode_tags: Vec<&str> = Vec::new();
+    for raw_tok in entities.split([',', ';', '|', ' ', '\t', '\n']) {
+        let tok = raw_tok.trim();
+        if let Some(sc) = tok.strip_prefix("scene:") {
+            let sc = sc.trim();
+            if !sc.is_empty() {
+                scene_tags.push(sc);
+            }
+        } else if let Some(md) = tok.strip_prefix("mode:") {
+            let md = md.trim();
+            if !md.is_empty() {
+                mode_tags.push(md);
+            }
+        }
+    }
+    if !scene_tags.is_empty()
+        && let Some(cur_scene) = active_scene.map(str::trim).filter(|s| !s.is_empty())
+        && !scene_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case(cur_scene))
+    {
+        return false;
+    }
+    if !mode_tags.is_empty()
+        && let Some(cur_mode) = active_mode.map(str::trim).filter(|s| !s.is_empty())
+        && !mode_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case(cur_mode))
+    {
+        return false;
+    }
+    true
+}
+
 fn normalize_memory_content(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -661,12 +703,33 @@ impl PlayerMemoryStore {
         active_game_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        self.list_semantic_memories_scoped_filtered(active_game_id, None, None, limit)
+    }
+
+    /// Game-agnostic tag-filtered semantic recall: if an entry's `entities` declares one or more
+    /// `scene:<name>` tags and `active_scene` is known, the entry is kept only when one of its
+    /// `scene:` tags matches `active_scene` (or `scene:all`). Same for `mode:<name>` vs
+    /// `active_mode`. Entries without `scene:` / `mode:` tags are always eligible.
+    pub fn list_semantic_memories_scoped_filtered(
+        &self,
+        active_game_id: Option<&str>,
+        active_scene: Option<&str>,
+        active_mode: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let game_scope = active_game_id
             .map(|g| format!("game:{g}"))
             .unwrap_or_else(|| "global".to_string());
+        // Fetch slightly over `limit` when filtering so filtered-out scene/mode chunks never
+        // starve eligible chunks.
+        let fetch_limit = if active_scene.is_some() || active_mode.is_some() {
+            (limit.saturating_mul(4)).max(64)
+        } else {
+            limit
+        };
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
@@ -677,10 +740,16 @@ impl PlayerMemoryStore {
             LIMIT ?2
             "#,
         )?;
-        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let rows = stmt.query_map(params![game_scope, fetch_limit as i64], Self::map_memory_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let entry = row?;
+            if entities_matches_scene_and_mode(&entry.entities, active_scene, active_mode) {
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -752,12 +821,30 @@ impl PlayerMemoryStore {
         active_game_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
+        self.list_reflection_memories_scoped_filtered(active_game_id, None, None, limit)
+    }
+
+    /// Game-agnostic scene/mode-filtered `Reflection` listing: reflection entries declaring
+    /// `scene:<name>` or `mode:<name>` in `entities` are returned only when matching the current
+    /// active scene/mode; untagged entries are always included.
+    pub fn list_reflection_memories_scoped_filtered(
+        &self,
+        active_game_id: Option<&str>,
+        active_scene: Option<&str>,
+        active_mode: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let game_scope = active_game_id
             .map(|g| format!("game:{g}"))
             .unwrap_or_else(|| "global".to_string());
+        let fetch_limit = if active_scene.is_some() || active_mode.is_some() {
+            (limit.saturating_mul(6)).max(64)
+        } else {
+            limit
+        };
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, scope, game_id, layer, provenance, entities, content, importance, consolidated, created_at
@@ -768,10 +855,16 @@ impl PlayerMemoryStore {
             LIMIT ?2
             "#,
         )?;
-        let rows = stmt.query_map(params![game_scope, limit as i64], Self::map_memory_row)?;
+        let rows = stmt.query_map(params![game_scope, fetch_limit as i64], Self::map_memory_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let entry = row?;
+            if entities_matches_scene_and_mode(&entry.entities, active_scene, active_mode) {
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -786,8 +879,39 @@ impl PlayerMemoryStore {
         reflection_limit: usize,
         recent_limit: usize,
     ) -> Result<Vec<MemoryEntry>> {
-        let mut out = self.list_semantic_memories_scoped(active_game_id, semantic_limit)?;
-        if semantic_limit > 0 && out.len() >= semantic_limit {
+        self.recall_for_deliberation_filtered(
+            query,
+            active_game_id,
+            None,
+            None,
+            semantic_limit,
+            reflection_limit,
+            recent_limit,
+        )
+    }
+
+    /// Game-agnostic scene/mode-filtered layered deliberation recall.
+    /// Semantic chunks declaring `scene:<tag>` or `mode:<tag>` in `entities` are included only
+    /// when matching the current `active_scene` / `active_mode`, eliminating off-scene and
+    /// wrong-mode prompt bloat while keeping `player-harness` 100% game-agnostic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recall_for_deliberation_filtered(
+        &self,
+        query: &str,
+        active_game_id: Option<&str>,
+        active_scene: Option<&str>,
+        active_mode: Option<&str>,
+        semantic_limit: usize,
+        reflection_limit: usize,
+        recent_limit: usize,
+    ) -> Result<Vec<MemoryEntry>> {
+        let mut out = self.list_semantic_memories_scoped_filtered(
+            active_game_id,
+            active_scene,
+            active_mode,
+            semantic_limit,
+        )?;
+        if semantic_limit > 0 && out.len() >= semantic_limit && active_scene.is_none() && active_mode.is_none() {
             let game_scope = active_game_id
                 .map(|g| format!("game:{g}"))
                 .unwrap_or_else(|| "global".to_string());
@@ -810,7 +934,12 @@ impl PlayerMemoryStore {
         }
         let mut seen: std::collections::HashSet<i64> = out.iter().map(|m| m.id).collect();
 
-        for m in self.list_reflection_memories_scoped(active_game_id, reflection_limit)? {
+        for m in self.list_reflection_memories_scoped_filtered(
+            active_game_id,
+            active_scene,
+            active_mode,
+            reflection_limit,
+        )? {
             if seen.insert(m.id) {
                 out.push(m);
             }
@@ -1741,6 +1870,122 @@ mod tests {
                     180,
                 )
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn semantic_recall_filters_by_scene_and_mode_tags_generically() {
+        let store = PlayerMemoryStore::open_in_memory().unwrap();
+        let scope = MemoryScope::Game("g_chess".into());
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "g_chess,core",
+                "Core invariant always visible",
+                0.95,
+            )
+            .unwrap();
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "g_chess,mode:standard",
+                "Standard mode interest rule",
+                0.91,
+            )
+            .unwrap();
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "g_chess,mode:hyper_roll",
+                "Hyper roll: do not hoard 50 gold",
+                0.84,
+            )
+            .unwrap();
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "g_chess,scene:lobby,scene:match_room",
+                "Lobby start button guide",
+                0.90,
+            )
+            .unwrap();
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Semantic,
+                Provenance::SelfObservation,
+                "g_chess,scene:in_match,scene:augment_modal",
+                "In-match prep & augment guide",
+                0.94,
+            )
+            .unwrap();
+
+        store
+            .save_memory_scoped(
+                scope.clone(),
+                "g_chess",
+                MemoryLayer::Reflection,
+                Provenance::SelfReflection,
+                "g_chess,scene:in_match,doctrine",
+                "In-match reflection doctrine",
+                0.75,
+            )
+            .unwrap();
+
+        let in_match_std = store
+            .recall_for_deliberation_filtered(
+                "",
+                Some("g_chess"),
+                Some("in_match"),
+                Some("standard"),
+                32,
+                4,
+                4,
+            )
+            .unwrap();
+        let contents: Vec<&str> = in_match_std.iter().map(|m| m.content.as_str()).collect();
+        assert!(contents.contains(&"Core invariant always visible"));
+        assert!(contents.contains(&"Standard mode interest rule"));
+        assert!(contents.contains(&"In-match prep & augment guide"));
+        assert!(contents.contains(&"In-match reflection doctrine"));
+        assert!(
+            !contents.contains(&"Hyper roll: do not hoard 50 gold"),
+            "wrong mode chunk must be excluded"
+        );
+        assert!(
+            !contents.contains(&"Lobby start button guide"),
+            "off-scene lobby chunk must be excluded during in_match"
+        );
+
+        let lobby_std = store
+            .recall_for_deliberation_filtered(
+                "",
+                Some("g_chess"),
+                Some("lobby"),
+                Some("standard"),
+                32,
+                4,
+                4,
+            )
+            .unwrap();
+        let lobby_contents: Vec<&str> = lobby_std.iter().map(|m| m.content.as_str()).collect();
+        assert!(lobby_contents.contains(&"Lobby start button guide"));
+        assert!(
+            !lobby_contents.contains(&"In-match reflection doctrine"),
+            "scene-tagged reflection must be excluded during off-scene lobby ticks"
         );
     }
 }

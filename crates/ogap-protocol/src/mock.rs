@@ -625,6 +625,7 @@ impl OgapPlugin for MockOgapPlugin {
                 action_name: params.chosen_action,
                 args: params.args.unwrap_or_default(),
                 expected_state_version: Some(params.expected_state_version),
+                expected_phase_epoch: None,
                 sequence_steps: params.sequence_steps,
             })
             .await?;

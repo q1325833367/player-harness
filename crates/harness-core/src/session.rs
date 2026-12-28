@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, Utc};
 use ogap_protocol::*;
@@ -125,12 +126,18 @@ pub enum DecisionHandlingOutcome {
 
 struct SessionState {
     lease: ControlLeaseState,
+    /// When set, an outer Slow Brain deliberation + execution + settle turn owns the
+    /// `SlowOverride` lease so individual `execute_slow_action` RPCs do not prematurely drop
+    /// the lease back to `Fast` after 1ms enqueue.
+    slow_turn_owner: Option<String>,
     active_fast_handles: HashMap<String, String>, // concurrency_group -> action_handle
     handle_to_playbook: HashMap<String, i64>,
     high_value_timestamps: VecDeque<DateTime<Utc>>,
     irreversible_count: usize,
     active_stance: Option<String>,
 }
+
+type EscalationWakeupTarget = (Arc<tokio::sync::Notify>, Option<Arc<AtomicU64>>);
 
 /// Active per-game session attached to an always-on `PlayerRuntime`.
 pub struct SessionRuntime {
@@ -140,7 +147,7 @@ pub struct SessionRuntime {
     pub session_id: String,
     pub manifest: GameManifest,
     pub risk_cfg: RiskGovernorConfig,
-    escalation_wakeup: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    escalation_wakeup: Mutex<Option<EscalationWakeupTarget>>,
     state: Mutex<SessionState>,
 }
 
@@ -199,6 +206,7 @@ impl SessionRuntime {
             escalation_wakeup: Mutex::new(None),
             state: Mutex::new(SessionState {
                 lease: ControlLeaseState::Fast,
+                slow_turn_owner: None,
                 active_fast_handles: HashMap::new(),
                 handle_to_playbook: HashMap::new(),
                 high_value_timestamps: VecDeque::new(),
@@ -211,7 +219,43 @@ impl SessionRuntime {
     /// Registers an external single-flight main-loop wakeup so Fast Brain escalations delegate
     /// to the host loop's single Slow Brain instead of spawning a concurrent 2nd Slow Brain call.
     pub async fn set_escalation_wakeup(&self, notify: Arc<tokio::sync::Notify>) {
-        *self.escalation_wakeup.lock().await = Some(notify);
+        *self.escalation_wakeup.lock().await = Some((notify, None));
+    }
+
+    /// Registers an external wakeup together with a monotonic event generation counter so the
+    /// main loop's generation-checked sleep loop never drops an escalation wakeup.
+    pub async fn set_escalation_wakeup_with_gen(
+        &self,
+        notify: Arc<tokio::sync::Notify>,
+        event_gen: Arc<AtomicU64>,
+    ) {
+        *self.escalation_wakeup.lock().await = Some((notify, Some(event_gen)));
+    }
+
+    /// Acquires a turn-scoped `SlowOverride` lease covering the full Slow Brain deliberation,
+    /// batch action dispatch, and settle cycle so Fast Brain frames cannot preempt or race mid-turn.
+    pub async fn begin_slow_turn_override(&self, owner_trace_id: String, ttl_ms: i64) {
+        let mut st = self.state.lock().await;
+        st.slow_turn_owner = Some(owner_trace_id.clone());
+        let effective_ttl = ttl_ms.max(self.risk_cfg.slow_override_ttl_ms);
+        self.set_lease_locked(
+            &mut st,
+            ControlLeaseState::SlowOverride {
+                owner_trace_id,
+                concurrency_group: "*".into(),
+                expires_at: Utc::now() + Duration::milliseconds(effective_ttl),
+            },
+            "slow_turn_deliberation_start",
+        );
+    }
+
+    /// Releases a turn-scoped `SlowOverride` lease back to `Fast` when the matching owner completes.
+    pub async fn end_slow_turn_override(&self, owner_trace_id: &str) {
+        let mut st = self.state.lock().await;
+        if st.slow_turn_owner.as_deref() == Some(owner_trace_id) {
+            st.slow_turn_owner = None;
+            self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_turn_completed");
+        }
     }
 
     pub async fn lease_state(&self) -> ControlLeaseState {
@@ -404,23 +448,62 @@ impl SessionRuntime {
         expected_state_version: Option<u64>,
         triggered_by_untrusted: bool,
     ) -> Result<ActResult> {
+        self.execute_slow_action_guarded(
+            trace_id,
+            action_name,
+            args,
+            expected_state_version,
+            None,
+            triggered_by_untrusted,
+        )
+        .await
+    }
+
+    /// Full Slow-Brain action entry point supporting coarse-grained `expected_phase_epoch`
+    /// guarding (safe across multi-action batches) and turn-scoped `SlowOverride` retention.
+    pub async fn execute_slow_action_guarded(
+        &self,
+        trace_id: String,
+        action_name: String,
+        args: Map<String, Value>,
+        expected_state_version: Option<u64>,
+        expected_phase_epoch: Option<u64>,
+        triggered_by_untrusted: bool,
+    ) -> Result<ActResult> {
         let spec = self.manifest.action_spec(&action_name).ok_or_else(|| {
             HarnessError::ParityViolation(format!("action `{action_name}` not declared in manifest"))
         })?;
 
-        let handle_to_cancel = {
+        let (handle_to_cancel, owns_outer_turn) = {
             let mut st = self.state.lock().await;
             self.enforce_risk_locked(&mut st, spec, false, triggered_by_untrusted)?;
-            self.set_lease_locked(
-                &mut st,
-                ControlLeaseState::SlowOverride {
-                    owner_trace_id: trace_id.clone(),
-                    concurrency_group: spec.concurrency_group.clone(),
-                    expires_at: Utc::now() + Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms),
-                },
-                "slow_brain_mutating_call",
+            let outer = st.slow_turn_owner.is_some();
+            let now = Utc::now();
+            let has_live_slow_override = matches!(
+                &st.lease,
+                ControlLeaseState::SlowOverride { expires_at, .. } if *expires_at > now
             );
-            st.active_fast_handles.remove(&spec.concurrency_group)
+            if !outer || !has_live_slow_override {
+                let owner_trace_id = st
+                    .slow_turn_owner
+                    .clone()
+                    .unwrap_or_else(|| trace_id.clone());
+                self.set_lease_locked(
+                    &mut st,
+                    ControlLeaseState::SlowOverride {
+                        owner_trace_id,
+                        concurrency_group: if outer {
+                            "__slow_turn__".into()
+                        } else {
+                            spec.concurrency_group.clone()
+                        },
+                        expires_at: now
+                            + Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms),
+                    },
+                    "slow_brain_mutating_call",
+                );
+            }
+            (st.active_fast_handles.remove(&spec.concurrency_group), outer)
         };
 
         if let Some(conflict_handle) = handle_to_cancel {
@@ -448,6 +531,7 @@ impl SessionRuntime {
                 "trace_id": trace_id,
                 "action_name": action_name,
                 "args": args,
+                "expected_phase_epoch": expected_phase_epoch,
                 "source": "slow_brain",
             }),
         );
@@ -460,14 +544,17 @@ impl SessionRuntime {
                 action_name: action_name.clone(),
                 args: args.clone(),
                 expected_state_version,
+                expected_phase_epoch,
                 sequence_steps: None,
             })
             .await;
 
-        // Auto-release lease back to Fast
-        {
+        // Only release lease immediately if no outer slow-turn lease owns it.
+        if !owns_outer_turn {
             let mut st = self.state.lock().await;
-            self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_completed");
+            if st.slow_turn_owner.is_none() {
+                self.set_lease_locked(&mut st, ControlLeaseState::Fast, "slow_override_completed");
+            }
         }
 
         let act_res = match rpc_res {
@@ -665,16 +752,20 @@ impl SessionRuntime {
             );
             let handles_to_cancel: Vec<String> = {
                 let mut st = self.state.lock().await;
-                // Re-check lease under lock to avoid TOCTOU when concurrent DecisionFrames race
-                if let ControlLeaseState::EscalatingHold { since, .. } = &st.lease
-                    && Utc::now() - *since < Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms)
-                {
+                let now = Utc::now();
+                // DEF-2: Re-check BOTH `slow_turn_owner`, live `SlowOverride`, and live
+                // `EscalatingHold` under lock after `decision_brain.decide().await` so a concurrent
+                // DecisionFrame can NEVER overwrite an active SlowOverride or spuriously bump event_gen!
+                let blocked_by_slow = st.slow_turn_owner.is_some()
+                    || matches!(&st.lease, ControlLeaseState::SlowOverride { expires_at, .. } if *expires_at > now)
+                    || matches!(&st.lease, ControlLeaseState::EscalatingHold { since, .. } if now - *since < Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms));
+                if blocked_by_slow {
                     return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
                 }
                 self.set_lease_locked(
                     &mut st,
                     ControlLeaseState::EscalatingHold {
-                        since: Utc::now(),
+                        since: now,
                         reason: reason.clone(),
                     },
                     "fast_brain_escalate",
@@ -693,16 +784,12 @@ impl SessionRuntime {
             }
 
             // Single-flight delegation: when an external main loop owns Slow Brain execution
-            // (e.g., `player-bridge`), wake it immediately instead of spawning a duplicate
-            // concurrent Slow Brain turn that can double-click a dismissed modal.
-            if let Some(wakeup) = self.escalation_wakeup.lock().await.clone() {
-                {
-                    let mut st = self.state.lock().await;
-                    self.set_lease_locked(
-                        &mut st,
-                        ControlLeaseState::Fast,
-                        "escalation_delegated_to_main_loop",
-                    );
+            // (e.g., `player-bridge`), keep `EscalatingHold` intact for debounce until the main
+            // loop acquires `SlowOverride` (or TTL expires), advance `event_gen` so the loop
+            // cannot miss the wakeup, and wake it immediately.
+            if let Some((wakeup, event_gen_opt)) = self.escalation_wakeup.lock().await.clone() {
+                if let Some(gen_counter) = event_gen_opt {
+                    gen_counter.fetch_add(1, Ordering::Release);
                 }
                 wakeup.notify_waiters();
                 return Ok(DecisionHandlingOutcome::EscalatedToSlowBrain { reason });
@@ -877,10 +964,18 @@ impl SessionRuntime {
             ))
         })?;
 
-        // Enforce risk governor across chosen action AND every step of any multi-step playbook
-        // (fast brain may NEVER invoke high_value / irreversible in steps[0] OR steps[1..]).
+        // Enforce risk governor AND re-check lease under lock (prevents TOCTOU if main loop
+        // acquired `SlowOverride` while `decision_brain.decide().await` was running) across chosen
+        // action AND every step of any multi-step playbook.
         {
             let mut st = self.state.lock().await;
+            let now = Utc::now();
+            let blocked_by_slow = st.slow_turn_owner.is_some()
+                || matches!(&st.lease, ControlLeaseState::SlowOverride { expires_at, .. } if *expires_at > now)
+                || matches!(&st.lease, ControlLeaseState::EscalatingHold { since, .. } if now - *since < Duration::milliseconds(self.risk_cfg.slow_override_ttl_ms));
+            if blocked_by_slow {
+                return Ok(DecisionHandlingOutcome::DeferredBySlowOverride);
+            }
             self.enforce_risk_locked(&mut st, spec, true, false)?;
             if let Some(ref seq) = chosen.sequence_steps {
                 for step in seq {
@@ -1070,7 +1165,7 @@ mod tests {
             simulated_delay_ms: 0,
         });
         let session = SessionRuntime::connect(
-            player,
+            player.clone(),
             plugin.clone(),
             fast,
             test_auth(),
@@ -1112,7 +1207,7 @@ mod tests {
         let (player, _) = make_player();
         let plugin = Arc::new(MockOgapPlugin::new());
         let session = SessionRuntime::connect(
-            player,
+            player.clone(),
             plugin.clone(),
             Arc::new(DisabledDecisionBrain),
             test_auth(),
@@ -1143,7 +1238,7 @@ mod tests {
             simulated_delay_ms: 80,
         });
         let session = SessionRuntime::connect(
-            player,
+            player.clone(),
             plugin.clone(),
             slow_fast,
             test_auth(),
@@ -1445,7 +1540,7 @@ mod tests {
         let (player, sink) = make_player();
         let plugin = Arc::new(MockOgapPlugin::new());
         let session = SessionRuntime::connect(
-            player,
+            player.clone(),
             plugin.clone(),
             Arc::new(DisabledDecisionBrain),
             test_auth(),
@@ -1590,7 +1685,7 @@ mod tests {
         );
         let plugin = Arc::new(MockOgapPlugin::new());
         let session = SessionRuntime::connect(
-            player,
+            player.clone(),
             plugin.clone(),
             Arc::new(DisabledDecisionBrain),
             test_auth(),
@@ -1623,6 +1718,145 @@ mod tests {
         assert_eq!(
             mems[0].provenance,
             crate::memory::Provenance::ExternalUntrusted
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_turn_override_spans_deliberation_and_escalation_hold_debounces_with_event_gen() {
+        let (player, _) = make_player();
+        let plugin = Arc::new(MockOgapPlugin::new());
+        let session = SessionRuntime::connect(
+            player.clone(),
+            plugin.clone(),
+            Arc::new(DisabledDecisionBrain),
+            test_auth(),
+            RiskGovernorConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        // 1) Turn-scoped SlowOverride survives execute_slow_action_guarded and blocks Fast Brain
+        session
+            .begin_slow_turn_override("turn_1".into(), 15_000)
+            .await;
+        let _ = session
+            .execute_slow_action_guarded(
+                "act_1".into(),
+                "move_to".into(),
+                {
+                    let mut m = Map::new();
+                    m.insert("x".into(), json!(1));
+                    m.insert("y".into(), json!(2));
+                    m
+                },
+                None,
+                Some(42),
+                false,
+            )
+            .await
+            .unwrap();
+        let frame1 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let out1 = session.handle_decision_frame(frame1).await.unwrap();
+        assert_eq!(
+            out1,
+            DecisionHandlingOutcome::DeferredBySlowOverride,
+            "SlowOverride must remain held across whole slow turn, not release after 1ms RPC"
+        );
+        session.end_slow_turn_override("turn_1").await;
+        assert_eq!(session.lease_state().await, ControlLeaseState::Fast);
+
+        // 2) Delegated escalation keeps EscalatingHold for debounce AND increments event_gen
+        let wakeup = Arc::new(tokio::sync::Notify::new());
+        let ev_gen = Arc::new(AtomicU64::new(0));
+        session
+            .set_escalation_wakeup_with_gen(wakeup, ev_gen.clone())
+            .await;
+        let frame2 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let out2 = session.handle_decision_frame(frame2).await.unwrap();
+        assert!(matches!(
+            out2,
+            DecisionHandlingOutcome::EscalatedToSlowBrain { .. }
+        ));
+        assert_eq!(
+            ev_gen.load(Ordering::Acquire),
+            1,
+            "delegated escalation must increment event_gen"
+        );
+        assert!(
+            matches!(session.lease_state().await, ControlLeaseState::EscalatingHold { .. }),
+            "EscalatingHold must stay active for debounce after delegating wakeup"
+        );
+        let frame3 = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let out3 = session.handle_decision_frame(frame3).await.unwrap();
+        assert_eq!(
+            out3,
+            DecisionHandlingOutcome::DeferredBySlowOverride,
+            "duplicate DecisionFrame right after escalation must be debounced"
+        );
+
+        // 3) DEF-2 concurrent TOCTOU race: DecisionFrame that started `decide().await` BEFORE
+        //    `begin_slow_turn_override` MUST NOT overwrite SlowOverride with EscalatingHold or
+        //    bump `event_gen` when `decide()` finishes!
+        struct DelayedEscalateBrain;
+        #[async_trait::async_trait]
+        impl DecisionBrainProvider for DelayedEscalateBrain {
+            async fn decide(
+                &self,
+                _query: &crate::brain::DecisionQuery,
+            ) -> Result<crate::brain::DecisionAnswer> {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                Ok(crate::brain::DecisionAnswer {
+                    chosen_candidate_id: "escalate_unknown".into(),
+                    confidence: 0.1,
+                    rationale_tag: "delayed_race".into(),
+                    latency_ms: 80,
+                    usage: None,
+                })
+            }
+        }
+        let session_race = Arc::new(
+            SessionRuntime::connect(
+                player.clone(),
+                plugin.clone(),
+                Arc::new(DelayedEscalateBrain),
+                PlayerAuth {
+                    kind: PlayerAuthKind::PlayerCredentials,
+                    account_id: "acct_race".into(),
+                    secret: "sec".into(),
+                },
+                RiskGovernorConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let race_gen = Arc::new(AtomicU64::new(0));
+        session_race
+            .set_escalation_wakeup_with_gen(Arc::new(tokio::sync::Notify::new()), race_gen.clone())
+            .await;
+        let race_frame = plugin.emit_decision_frame(2000, Utc::now()).await.unwrap();
+        let s_clone = session_race.clone();
+        let task = tokio::spawn(async move { s_clone.handle_decision_frame(race_frame).await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        session_race
+            .begin_slow_turn_override("slow_turn_race".into(), 45_000)
+            .await;
+        let race_out = task.await.unwrap().unwrap();
+        assert_eq!(
+            race_out,
+            DecisionHandlingOutcome::DeferredBySlowOverride,
+            "in-flight DecisionFrame must defer when SlowOverride was acquired during decide().await"
+        );
+        assert_eq!(
+            race_gen.load(Ordering::Acquire),
+            0,
+            "deferred race DecisionFrame must NOT increment event_gen"
+        );
+        assert!(
+            matches!(
+                session_race.lease_state().await,
+                ControlLeaseState::SlowOverride { .. }
+            ),
+            "SlowOverride lease must remain intact after concurrent DecisionFrame completes"
         );
     }
 }
