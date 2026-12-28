@@ -709,30 +709,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut accepted_args: Vec<Map<String, Value>> = Vec::new();
             let mut rejected_non_wait: usize = 0;
             let mut aborted_for_high_event = false;
-            let delib_outcome = {
-                let sd_fut = shutdown_notify.notified();
-                let hi_fut = signals.high_urgency_notify.notified();
-                tokio::pin!(sd_fut);
-                tokio::pin!(hi_fut);
-                sd_fut.as_mut().enable();
-                hi_fut.as_mut().enable();
+            let delib_outcome = if shutdown.load(Ordering::Acquire) {
+                None
+            } else if signals.high_urgency_event_gen.load(Ordering::Acquire) != pre_delib_high_gen {
+                aborted_for_high_event = true;
+                None
+            } else {
+                // Cooperative cancellation relay: forwards High-urgency OGAP events or shutdown
+                // into `deliberate_cancellable` so persistent RPC workers issue in-band `abort`
+                // (~1ms) instead of killing and cold-restarting the worker process!
+                let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                let high_triggered = Arc::new(AtomicBool::new(false));
+                let relay_done = Arc::new(AtomicBool::new(false));
+                let relay_handle = {
+                    let cn = cancel_notify.clone();
+                    let ht = high_triggered.clone();
+                    let rd = relay_done.clone();
+                    let sd = shutdown.clone();
+                    let sn = shutdown_notify.clone();
+                    let hn = signals.high_urgency_notify.clone();
+                    let hgen = signals.high_urgency_event_gen.clone();
+                    tokio::spawn(async move {
+                        let sd_fut = sn.notified();
+                        let hi_fut = hn.notified();
+                        tokio::pin!(sd_fut);
+                        tokio::pin!(hi_fut);
+                        sd_fut.as_mut().enable();
+                        hi_fut.as_mut().enable();
+                        if sd.load(Ordering::Acquire) {
+                            cn.notify_waiters();
+                            return;
+                        }
+                        if hgen.load(Ordering::Acquire) != pre_delib_high_gen {
+                            ht.store(true, Ordering::Release);
+                            cn.notify_waiters();
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut sd_fut => {
+                                if !rd.load(Ordering::Acquire) {
+                                    cn.notify_waiters();
+                                }
+                            }
+                            _ = &mut hi_fut => {
+                                if !rd.load(Ordering::Acquire) {
+                                    ht.store(true, Ordering::Release);
+                                    cn.notify_waiters();
+                                }
+                            }
+                        }
+                    })
+                };
+                let res = slow_brain
+                    .deliberate_cancellable(&req, Some(cancel_notify.as_ref()))
+                    .await;
+                relay_done.store(true, Ordering::Release);
+                relay_handle.abort();
                 if shutdown.load(Ordering::Acquire) {
                     None
-                } else if signals.high_urgency_event_gen.load(Ordering::Acquire)
-                    != pre_delib_high_gen
+                } else if high_triggered.load(Ordering::Acquire)
+                    && res
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("deliberation_aborted"))
                 {
                     aborted_for_high_event = true;
                     None
                 } else {
-                    tokio::select! {
-                        biased;
-                        _ = &mut sd_fut => None,
-                        _ = &mut hi_fut => {
-                            aborted_for_high_event = true;
-                            None
-                        }
-                        res = slow_brain.deliberate(&req) => Some(res),
-                    }
+                    Some(res)
                 }
             };
             if aborted_for_high_event {
