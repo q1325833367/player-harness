@@ -176,7 +176,7 @@ pub(crate) fn compute_cadence_sleep_ms(
         TurnCadenceOutcome::DeliberationFailed => match consecutive_fail_turns {
             0 | 1 => active_ms.min(500),
             2 => 1_500u64.clamp(active_ms, idle_ms),
-            _ => idle_ms,
+            _ => 2_500u64.clamp(active_ms, idle_ms),
         },
         TurnCadenceOutcome::ActionFailed => match consecutive_fail_turns {
             0 | 1 => active_ms,

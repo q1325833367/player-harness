@@ -597,10 +597,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .trusted_meta
                 .get("phase_epoch")
                 .and_then(Value::as_u64);
-            let obs_window_remaining_ms = obs
-                .trusted_meta
-                .get("window_remaining_ms")
-                .and_then(Value::as_u64);
             if let Some(ep) = obs_phase_epoch {
                 signals
                     .latest_event_phase_epoch
@@ -901,26 +897,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cfg.enable_playbooks,
                     );
 
-                    // Pre-dispatch freshness gate: drop stale plans if a coarse phase/scene/modal
-                    // transition occurred or the action window deadline already elapsed while
-                    // deliberating (prevents 25s-old prep moves from colliding with combat).
+                    // Pre-dispatch freshness gate: drop stale plans ONLY when an actual coarse
+                    // `phase_epoch` transition occurred while deliberating (never drop valid
+                    // late-prep/cross-phase actions like `equip_item`/`sweep_loot_orbs` purely on
+                    // an approximate countdown guess while `phase_epoch` has not even changed!).
                     let phase_epoch_stale = obs_phase_epoch.is_some_and(|ep| {
                         signals.latest_event_phase_epoch.load(Ordering::Acquire) > ep
                     });
-                    let window_expired = obs_window_remaining_ms
-                        .is_some_and(|rem| rem > 0 && delib_ms >= rem);
-                    if !resp.proposed_actions.is_empty() && (phase_epoch_stale || window_expired) {
-                        let drop_reason = if phase_epoch_stale {
-                            "stale_plan_dropped_phase_epoch"
-                        } else {
-                            "stale_plan_dropped_window_deadline"
-                        };
+                    if !resp.proposed_actions.is_empty() && phase_epoch_stale {
+                        let drop_reason = "stale_plan_dropped_phase_epoch";
                         tracing::info!(
                             tick,
                             delib_ms,
                             obs_phase_epoch = ?obs_phase_epoch,
                             latest_phase_epoch = signals.latest_event_phase_epoch.load(Ordering::Acquire),
-                            obs_window_remaining_ms = ?obs_window_remaining_ms,
                             dropped_actions = resp.proposed_actions.len(),
                             reason = drop_reason,
                             "dropping expired slow-brain action batch before dispatch; re-observing"
