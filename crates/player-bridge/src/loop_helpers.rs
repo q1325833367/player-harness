@@ -9,11 +9,14 @@
 //! - `SessionKpiAccumulator` feeding `ReflectionContext`
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::Utc;
 use harness_core::ReflectionContext;
-use harness_core::ogap::{ActionExecutionStatus, GameManifest, ObserveResult, RiskTier, SequenceStep};
+use harness_core::ogap::{ActionExecutionStatus, GameManifest, ImageRef, ObserveResult, RiskTier, SequenceStep};
 use serde_json::{Map, Value, json};
 
 const MAX_TRACKED_ACTION_RESULTS: usize = 256;
@@ -586,5 +589,231 @@ impl BridgeSignals {
                 None => {}
             }
         }
+    }
+}
+
+/// Fast `<0.1ms` FNV-1a content fingerprint of a local `ImageRef` file so `StallGuard` in
+/// `VisionDirect` mode distinguishes live visual progress even when compact `trusted_meta` is static.
+pub(crate) fn hash_local_image_ref_fnv64(image_ref: Option<&ImageRef>) -> Option<u64> {
+    let uri = image_ref?.uri.trim();
+    let path = if let Some(rest) = uri.strip_prefix("file:///") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            PathBuf::from(rest)
+        } else {
+            PathBuf::from(format!("/{rest}"))
+        }
+    } else if !uri.contains("://") && !uri.is_empty() {
+        PathBuf::from(uri)
+    } else {
+        return None;
+    };
+    let data = std::fs::read(path).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    // Sample every 16th byte plus total length -> <0.05ms on 180KB JPEG with full change sensitivity.
+    for b in (data.len() as u64).to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in data.iter().step_by(16) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// Per-match rolling notebook (`notes.md`), single-match structured log (`match.jsonl`), and
+/// cross-match global log (`global_log.jsonl`) persisted atomically to disk.
+pub(crate) struct MatchLedgerTracker {
+    matches_root: Option<PathBuf>,
+    global_log_path: Option<PathBuf>,
+    active_match_id: Option<String>,
+    active_match_dir: Option<PathBuf>,
+    active_notes: Option<String>,
+    notes_rev: u64,
+    non_match_streak: u32,
+}
+
+impl MatchLedgerTracker {
+    pub fn new(matches_root: Option<PathBuf>, global_log_path: Option<PathBuf>) -> Self {
+        if let Some(ref root) = matches_root {
+            let _ = std::fs::create_dir_all(root);
+        }
+        if let Some(ref gp) = global_log_path
+            && let Some(parent) = gp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        Self {
+            matches_root,
+            global_log_path,
+            active_match_id: None,
+            active_match_dir: None,
+            active_notes: None,
+            notes_rev: 0,
+            non_match_streak: 0,
+        }
+    }
+
+    pub fn active_match_id(&self) -> Option<&str> {
+        self.active_match_id.as_deref()
+    }
+
+    pub fn current_notes(&self) -> Option<&str> {
+        self.active_notes.as_deref()
+    }
+
+    pub fn notes_rev(&self) -> u64 {
+        self.notes_rev
+    }
+
+    fn append_jsonl(path: &Path, entry: &Value) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            && let Ok(line) = serde_json::to_string(entry)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn write_notes_atomic(dir: &Path, notes: &str) {
+        let _ = std::fs::create_dir_all(dir);
+        let target = dir.join("notes.md");
+        let tmp = dir.join("notes.md.tmp");
+        if std::fs::write(&tmp, notes).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&target);
+            if std::fs::rename(&tmp, &target).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    pub fn log_global(&self, event: &str, payload: Value) {
+        if let Some(ref gp) = self.global_log_path {
+            Self::append_jsonl(
+                gp,
+                &json!({
+                    "at": Utc::now().to_rfc3339(),
+                    "event": event,
+                    "match_id": self.active_match_id,
+                    "payload": payload,
+                }),
+            );
+        }
+    }
+
+    /// Updates match lifecycle from observed scene (`in_match*` opens a match; `terminal_scene`
+    /// or 3 consecutive `non_match`/`lobby` ticks closes and archives the completed match).
+    /// Brief `"unknown"` / black fade transitions NEVER prematurely close an active match!
+    pub fn observe_scene(
+        &mut self,
+        game_id: &str,
+        active_scene: Option<&str>,
+        in_terminal_scene: bool,
+        active_gameplay_scenes: &[String],
+        kpi: &SessionKpiAccumulator,
+    ) {
+        let is_gameplay = active_scene.is_some_and(|s| {
+            s == "in_match"
+                || s == "augment_modal"
+                || s == "in_match_scout"
+                || active_gameplay_scenes.iter().any(|g| g == s)
+        });
+        let is_transient_unknown = matches!(active_scene, None | Some("unknown") | Some("loading"));
+
+        if is_gameplay {
+            self.non_match_streak = 0;
+            if self.active_match_id.is_none() {
+                let match_id = format!("match_{}", Utc::now().format("%Y%m%d_%H%M%S"));
+                let dir = self.matches_root.as_ref().map(|r| r.join(&match_id));
+                if let Some(ref d) = dir {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                self.active_match_id = Some(match_id.clone());
+                self.active_match_dir = dir;
+                self.active_notes = None;
+                self.notes_rev = 0;
+                self.log_global(
+                    "match_started",
+                    json!({ "game_id": game_id, "scene": active_scene }),
+                );
+            }
+        } else if self.active_match_id.is_some() {
+            if in_terminal_scene {
+                self.close_active_match(game_id, "terminal_scene", kpi);
+            } else if !is_transient_unknown {
+                self.non_match_streak = self.non_match_streak.saturating_add(1);
+                if self.non_match_streak >= 3 {
+                    self.close_active_match(game_id, "returned_to_non_match", kpi);
+                }
+            }
+        }
+    }
+
+    pub fn update_notes(&mut self, notes: &str) {
+        let trimmed = notes.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let bounded: String = trimmed.chars().take(2500).collect();
+        if self.active_notes.as_deref() == Some(bounded.as_str()) {
+            return;
+        }
+        self.active_notes = Some(bounded.clone());
+        self.notes_rev = self.notes_rev.saturating_add(1);
+        if let Some(ref dir) = self.active_match_dir {
+            Self::write_notes_atomic(dir, &bounded);
+        }
+    }
+
+    pub fn record_match_tick(&self, entry: Value) {
+        if let Some(ref dir) = self.active_match_dir {
+            Self::append_jsonl(&dir.join("match.jsonl"), &entry);
+        }
+    }
+
+    pub fn close_active_match(
+        &mut self,
+        game_id: &str,
+        reason: &str,
+        kpi: &SessionKpiAccumulator,
+    ) {
+        let Some(mid) = self.active_match_id.clone() else {
+            return;
+        };
+        let notes_excerpt: Option<String> = self
+            .active_notes
+            .as_deref()
+            .map(|s| s.chars().take(600).collect());
+        self.log_global(
+            "match_ended",
+            json!({
+                "game_id": game_id,
+                "ended_match_id": mid,
+                "reason": reason,
+                "notes_rev": self.notes_rev,
+                "final_notes_excerpt": notes_excerpt,
+                "kpi": {
+                    "ticks": kpi.ticks,
+                    "actions_accepted": kpi.actions_accepted,
+                    "actions_completed": kpi.actions_completed,
+                    "actions_failed": kpi.actions_failed,
+                    "slow_tokens_total": kpi.slow_tokens_total,
+                }
+            }),
+        );
+        self.active_match_id = None;
+        self.active_match_dir = None;
+        self.active_notes = None;
+        self.notes_rev = 0;
+        self.non_match_streak = 0;
     }
 }

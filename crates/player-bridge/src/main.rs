@@ -8,7 +8,7 @@
 mod loop_helpers;
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,11 +30,11 @@ use harness_core::{
     SlowBrainResponse, TelemetryKind, TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
-    BridgeSignals, ReconnectState, SessionKpiAccumulator, TurnCadenceOutcome,
+    BridgeSignals, MatchLedgerTracker, ReconnectState, SessionKpiAccumulator, TurnCadenceOutcome,
     build_compact_action_specs, build_deliberation_query_hint, canonicalize_meta_for_stall_guard,
     compute_cadence_sleep_ms, compute_settle_budget_ms_with_args, filter_valid_playbooks_for_scene,
-    is_retryable_act_error, is_transient_display_paused_error, should_reset_terminal_reflection,
-    validate_playbook_steps,
+    hash_local_image_ref_fnv64, is_retryable_act_error, is_transient_display_paused_error,
+    should_reset_terminal_reflection, validate_playbook_steps,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -192,6 +192,28 @@ struct PlayerBridgeConfig {
     /// injecting empty/stale playbook scaffolding when Playbooks are unused).
     #[serde(default)]
     enable_playbooks: bool,
+    /// Per-turn recall cap for Semantic SQLite knowledge chunks (default 32; set 0 in
+    /// direct-vision mode to avoid injecting obsolete OCR manuals).
+    #[serde(default = "default_max_semantic_memories")]
+    max_semantic_memories: usize,
+    #[serde(default = "default_max_dynamic_memories")]
+    max_episodic_memories: usize,
+    #[serde(default = "default_max_dynamic_memories")]
+    max_reflection_memories: usize,
+    /// Optional directory for per-match rolling notebooks (`notes.md`) and single-match logs (`match.jsonl`).
+    #[serde(default)]
+    match_log_dir: Option<String>,
+    /// Optional path for the cross-match global log (`global_log.jsonl`).
+    #[serde(default)]
+    global_log: Option<String>,
+}
+
+fn default_max_semantic_memories() -> usize {
+    32
+}
+
+fn default_max_dynamic_memories() -> usize {
+    4
 }
 
 fn default_tick_ms() -> u64 {
@@ -449,6 +471,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session_slow_usage = TokenUsage::default();
     let mut session_kpi = SessionKpiAccumulator::default();
     let mut recent_action_outcomes: VecDeque<Value> = VecDeque::new();
+    let default_log_parent = cfg
+        .telemetry_log
+        .as_deref()
+        .and_then(|p| Path::new(p).parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let matches_dir = cfg
+        .match_log_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| default_log_parent.as_ref().map(|p| p.join("matches")));
+    let global_log_path = cfg
+        .global_log
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| default_log_parent.as_ref().map(|p| p.join("global_log.jsonl")));
+    let mut match_ledger = MatchLedgerTracker::new(matches_dir, global_log_path);
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
@@ -520,6 +559,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tick_obs_event_gen = signals.event_gen.load(Ordering::Acquire);
         let mut action_sig = String::new();
         let mut turn_outcome = TurnCadenceOutcome::PassiveWait;
+        let mut suggested_wait_ms: Option<u64> = None;
         let mut in_terminal_scene = false;
         let mut pending_control: Option<SessionControlCommand> = None;
 
@@ -617,6 +657,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reflected_in_terminal_scene = false;
                 session_kpi.reset_for_next_session();
             }
+            match_ledger.observe_scene(
+                &current.session.manifest.game_id,
+                active_scene_opt,
+                in_terminal_scene,
+                &cfg.stall_guard.active_gameplay_scenes,
+                &session_kpi,
+            );
 
             let current_stance = current.session.active_stance().await;
             let (memories, active_playbooks) = {
@@ -628,9 +675,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(&current.session.manifest.game_id),
                         active_scene_opt,
                         active_mode_opt,
-                        32,
-                        4,
-                        4,
+                        cfg.max_semantic_memories,
+                        cfg.max_episodic_memories,
+                        cfg.max_reflection_memories,
                     )
                     .unwrap_or_default();
                 let pbs = if cfg.enable_playbooks {
@@ -666,6 +713,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && let Some(obj) = trusted_ctx.as_object_mut()
             {
                 obj.insert("active_stance".into(), json!(stance));
+            }
+            if let Some(notes) = match_ledger.current_notes()
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert("match_notes".into(), json!(notes));
+                obj.insert("match_notes_rev".into(), json!(match_ledger.notes_rev()));
+            }
+            if let Some(mid) = match_ledger.active_match_id()
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert("match_id".into(), json!(mid));
             }
             let valid_playbooks = filter_valid_playbooks_for_scene(
                 &current.session.manifest,
@@ -707,6 +765,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || memories
                     .iter()
                     .any(|m| m.provenance == Provenance::ExternalUntrusted);
+            let obs_image_hash = hash_local_image_ref_fnv64(obs.image_ref.as_ref());
             let req = SlowBrainRequest {
                 player_id: cfg.player_id.clone(),
                 game_id: Some(current.session.manifest.game_id.clone()),
@@ -887,7 +946,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .set_active_stance(resp.active_stance.clone())
                                 .await;
                         }
+                        if let Some(ref notes) = resp.match_notes {
+                            match_ledger.update_notes(notes);
+                        }
                     }
+                    suggested_wait_ms = resp.next_wait_ms;
+                    let proposed_for_log: Vec<Value> = resp
+                        .proposed_actions
+                        .iter()
+                        .map(|a| json!({ "action": a.action_name, "args": a.args }))
+                        .collect();
+                    match_ledger.record_match_tick(json!({
+                        "at": Utc::now().to_rfc3339(),
+                        "tick": tick,
+                        "scene": active_scene_opt,
+                        "in_match_view": obs.trusted_meta.get("in_match_view"),
+                        "latency_ms": delib_ms,
+                        "tokens": resp.usage.as_ref().map(|u| u.total_tokens),
+                        "thought": resp.thought_summary,
+                        "actions": proposed_for_log,
+                        "next_wait_ms": resp.next_wait_ms,
+                        "notes_rev": match_ledger.notes_rev(),
+                    }));
                     persist_brain_outputs_with_opts(
                         &player,
                         &current.session.manifest.game_id,
@@ -937,6 +1017,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     for act in resp.proposed_actions {
                         action_sig.push_str(&act.action_name);
+                        if !act.args.is_empty() {
+                            action_sig.push(':');
+                            action_sig.push_str(&serde_json::to_string(&act.args).unwrap_or_default());
+                        }
                         action_sig.push(';');
                         let trace_id = format!("pb_{}", Uuid::new_v4().simple());
                         let mut attempt_res = current
@@ -1033,6 +1117,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !accepted_handles.is_empty() {
                 let post_act_high_event_gen =
                     signals.high_urgency_event_gen.load(Ordering::Acquire);
+                let post_act_any_event_gen = signals.event_gen.load(Ordering::Acquire);
+                let wait_only_batch = accepted_handles.iter().all(|(_, name)| name == "wait");
                 let budget_ms = compute_settle_budget_ms_with_args(
                     &current.session.manifest,
                     &accepted_handles,
@@ -1059,23 +1145,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tracing::info!("breaking action settle early on High-urgency OGAP event");
                         break;
                     }
+                    if wait_only_batch
+                        && signals.event_gen.load(Ordering::Acquire) != post_act_any_event_gen
+                    {
+                        tracing::info!("breaking wait settle early on incoming OGAP wakeup event");
+                        break;
+                    }
                     let now = tokio::time::Instant::now();
                     if now >= settle_deadline {
                         break;
                     }
                     let notified = signals.action_result_notify.notified();
                     let hi_fut = signals.high_urgency_notify.notified();
+                    let ev_fut = signals.event_wakeup.notified();
                     let sd_fut = shutdown_notify.notified();
                     tokio::pin!(notified);
                     tokio::pin!(hi_fut);
+                    tokio::pin!(ev_fut);
                     tokio::pin!(sd_fut);
                     notified.as_mut().enable();
                     hi_fut.as_mut().enable();
+                    ev_fut.as_mut().enable();
                     sd_fut.as_mut().enable();
                     if shutdown.load(Ordering::Acquire)
                         || signals.all_handles_settled(&accepted_handles)
                         || signals.high_urgency_event_gen.load(Ordering::Acquire)
                             != post_act_high_event_gen
+                        || (wait_only_batch
+                            && signals.event_gen.load(Ordering::Acquire) != post_act_any_event_gen)
                     {
                         break;
                     }
@@ -1084,6 +1181,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = &mut sd_fut => { break; }
                         _ = &mut hi_fut => {
                             tracing::info!("breaking action settle early on High-urgency OGAP event");
+                            break;
+                        }
+                        _ = &mut ev_fut, if wait_only_batch => {
+                            tracing::info!("breaking wait settle early on incoming OGAP wakeup event");
                             break;
                         }
                         _ = tokio::time::sleep(settle_deadline - now) => { break; }
@@ -1132,9 +1233,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stable_meta =
                 canonicalize_meta_for_stall_guard(&obs.trusted_meta, &cfg.stall_guard.ignore_volatile_keys);
             let cur_sig = format!(
-                "{}|{}|{}",
+                "{}|{}|{:?}|{}",
                 obs.channel,
                 serde_json::to_string(&stable_meta).unwrap_or_default(),
+                obs_image_hash,
                 action_sig
             );
             if cur_sig == last_loop_sig {
@@ -1235,6 +1337,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match cmd {
                 SessionControlCommand::Unmount { reason } => {
                     if let Some(m) = mounted.take() {
+                        match_ledger.close_active_match(
+                            &m.session.manifest.game_id,
+                            &format!("unmount:{reason}"),
+                            &session_kpi,
+                        );
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
                         signals.reset_for_new_session();
@@ -1257,6 +1364,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .is_some_and(|m| m.session.manifest.game_id == entry.game_id);
                             if !already_same {
                                 if let Some(prev) = mounted.take() {
+                                    match_ledger.close_active_match(
+                                        &prev.session.manifest.game_id,
+                                        &format!("switch_to:{game_id}"),
+                                        &session_kpi,
+                                    );
                                     let _ = prev
                                         .session
                                         .graceful_disconnect(&format!("switch_to:{game_id}:{reason}"))
@@ -1366,6 +1478,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             idle_ms
                 .saturating_mul(1u64 << shift)
                 .min(cfg.stall_guard.max_backoff_ms)
+        } else if let Some(hint_ms) = suggested_wait_ms
+            && hint_ms > 0
+            && matches!(
+                turn_outcome,
+                TurnCadenceOutcome::Productive
+                    | TurnCadenceOutcome::PassiveWait
+                    | TurnCadenceOutcome::ExplicitWait
+            )
+        {
+            hint_ms.clamp(active_ms, 15_000)
         } else {
             compute_cadence_sleep_ms(turn_outcome, consecutive_fail_turns, active_ms, idle_ms)
         };
@@ -1440,6 +1562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "process_exit"
         };
+        match_ledger.close_active_match(&m.session.manifest.game_id, reason, &session_kpi);
         let _ = m.session.graceful_disconnect(reason).await;
         m.notif_task.abort();
     }
@@ -2375,5 +2498,74 @@ mod tests {
             default_ignore_volatile_keys().iter().any(|k| k == "window_remaining_ms"),
             "window_remaining_ms must be ignored by StallGuard signature"
         );
+    }
+
+    #[test]
+    fn match_ledger_tracker_persists_notes_md_match_jsonl_and_global_log_with_flicker_resilience() {
+        let base = std::env::temp_dir().join(format!(
+            "bridge_ledger_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let matches_dir = base.join("matches");
+        let global_log = base.join("global_log.jsonl");
+        let mut tracker = MatchLedgerTracker::new(Some(matches_dir.clone()), Some(global_log.clone()));
+        let active_scenes = default_active_gameplay_scenes();
+        let kpi = SessionKpiAccumulator {
+            ticks: 12,
+            actions_accepted: 8,
+            actions_completed: 8,
+            slow_tokens_total: 24_000,
+            ..Default::default()
+        };
+
+        // 1) Lobby does not open a match
+        tracker.observe_scene("com.tencent.jkchess", Some("lobby"), false, &active_scenes, &kpi);
+        assert!(tracker.active_match_id().is_none());
+
+        // 2) Entering in_match opens match dir + logs match_started globally
+        tracker.observe_scene("com.tencent.jkchess", Some("in_match"), false, &active_scenes, &kpi);
+        let mid = tracker.active_match_id().expect("match opened").to_string();
+        tracker.update_notes("Comp: Pentakill 5 | Econ: 50g slowroll | Carry: Viego (BT+Titans)");
+        assert_eq!(tracker.notes_rev(), 1);
+        tracker.record_match_tick(json!({"tick": 1, "thought": "buy S1"}));
+
+        let notes_path = matches_dir.join(&mid).join("notes.md");
+        let match_log_path = matches_dir.join(&mid).join("match.jsonl");
+        assert!(std::fs::read_to_string(&notes_path).unwrap().contains("Pentakill 5"));
+        assert!(std::fs::read_to_string(&match_log_path).unwrap().contains("buy S1"));
+
+        // 3) Transient unknown / loading flicker MUST NOT close match or wipe match_notes!
+        tracker.observe_scene("com.tencent.jkchess", Some("unknown"), false, &active_scenes, &kpi);
+        tracker.observe_scene("com.tencent.jkchess", Some("unknown"), false, &active_scenes, &kpi);
+        assert_eq!(tracker.active_match_id(), Some(mid.as_str()));
+        assert!(tracker.current_notes().unwrap().contains("Pentakill 5"));
+
+        // 4) Terminal post_match closes match, writes match_ended to global_log.jsonl, and clears active notes
+        tracker.observe_scene("com.tencent.jkchess", Some("post_match"), true, &active_scenes, &kpi);
+        assert!(tracker.active_match_id().is_none());
+        assert!(tracker.current_notes().is_none());
+        let gtxt = std::fs::read_to_string(&global_log).unwrap();
+        assert!(gtxt.contains("match_started") && gtxt.contains("match_ended") && gtxt.contains("Pentakill 5"));
+
+        // 5) hash_local_image_ref_fnv64 distinguishes updated JPEG frames for StallGuard
+        let img_file = base.join("frame.jpg");
+        std::fs::write(&img_file, b"FRAME_A_1234567890_ABCDEF").unwrap();
+        let uri = format!(
+            "file:///{}",
+            img_file.to_string_lossy().replace('\\', "/").trim_start_matches('/')
+        );
+        let iref = harness_core::ogap::ImageRef {
+            uri,
+            mime: "image/jpeg".into(),
+            width: 1280,
+            height: 728,
+            expires_at: Utc::now(),
+        };
+        let h1 = hash_local_image_ref_fnv64(Some(&iref)).unwrap();
+        std::fs::write(&img_file, b"FRAME_B_9876543210_ZYXWVU").unwrap();
+        let h2 = hash_local_image_ref_fnv64(Some(&iref)).unwrap();
+        assert_ne!(h1, h2, "StallGuard image hash must change when frame bytes change");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
