@@ -622,6 +622,15 @@ pub(crate) fn hash_local_image_ref_fnv64(image_ref: Option<&ImageRef>) -> Option
     Some(h)
 }
 
+/// Summary returned when an active match finishes and is archived to `global_log.jsonl`.
+#[derive(Debug, Clone)]
+pub(crate) struct ClosedMatchSummary {
+    pub match_id: String,
+    pub reason: String,
+    pub final_notes: Option<String>,
+    pub notes_rev: u64,
+}
+
 /// Per-match rolling notebook (`notes.md`), single-match structured log (`match.jsonl`), and
 /// cross-match global log (`global_log.jsonl`) persisted atomically to disk.
 pub(crate) struct MatchLedgerTracker {
@@ -632,6 +641,7 @@ pub(crate) struct MatchLedgerTracker {
     active_notes: Option<String>,
     notes_rev: u64,
     non_match_streak: u32,
+    match_seq: u64,
 }
 
 impl MatchLedgerTracker {
@@ -653,6 +663,7 @@ impl MatchLedgerTracker {
             active_notes: None,
             notes_rev: 0,
             non_match_streak: 0,
+            match_seq: 0,
         }
     }
 
@@ -711,8 +722,10 @@ impl MatchLedgerTracker {
     }
 
     /// Updates match lifecycle from observed scene (`in_match*` opens a match; `terminal_scene`
-    /// or 3 consecutive `non_match`/`lobby` ticks closes and archives the completed match).
-    /// Brief `"unknown"` / black fade transitions NEVER prematurely close an active match!
+    /// or 2 consecutive `non_match`/`lobby` ticks closes and archives the completed match,
+    /// returning `Some(ClosedMatchSummary)` so the bridge can clear stance, persist a cross-match
+    /// episodic record, trigger reflection, and reset per-match KPIs).
+    /// Brief `"unknown"` / `"loading"` fade transitions NEVER prematurely close an active match!
     pub fn observe_scene(
         &mut self,
         game_id: &str,
@@ -720,7 +733,7 @@ impl MatchLedgerTracker {
         in_terminal_scene: bool,
         active_gameplay_scenes: &[String],
         kpi: &SessionKpiAccumulator,
-    ) {
+    ) -> Option<ClosedMatchSummary> {
         let is_gameplay = active_scene.is_some_and(|s| {
             s == "in_match"
                 || s == "augment_modal"
@@ -732,7 +745,12 @@ impl MatchLedgerTracker {
         if is_gameplay {
             self.non_match_streak = 0;
             if self.active_match_id.is_none() {
-                let match_id = format!("match_{}", Utc::now().format("%Y%m%d_%H%M%S"));
+                self.match_seq = self.match_seq.saturating_add(1);
+                let match_id = format!(
+                    "match_{}_{}",
+                    Utc::now().format("%Y%m%d_%H%M%S"),
+                    self.match_seq
+                );
                 let dir = self.matches_root.as_ref().map(|r| r.join(&match_id));
                 if let Some(ref d) = dir {
                     let _ = std::fs::create_dir_all(d);
@@ -746,15 +764,22 @@ impl MatchLedgerTracker {
                     json!({ "game_id": game_id, "scene": active_scene }),
                 );
             }
+            None
         } else if self.active_match_id.is_some() {
             if in_terminal_scene {
-                self.close_active_match(game_id, "terminal_scene", kpi);
+                self.close_active_match(game_id, "terminal_scene", kpi)
             } else if !is_transient_unknown {
                 self.non_match_streak = self.non_match_streak.saturating_add(1);
-                if self.non_match_streak >= 3 {
-                    self.close_active_match(game_id, "returned_to_non_match", kpi);
+                if self.non_match_streak >= 2 {
+                    self.close_active_match(game_id, "returned_to_non_match", kpi)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        } else {
+            None
         }
     }
 
@@ -785,12 +810,11 @@ impl MatchLedgerTracker {
         game_id: &str,
         reason: &str,
         kpi: &SessionKpiAccumulator,
-    ) {
-        let Some(mid) = self.active_match_id.clone() else {
-            return;
-        };
-        let notes_excerpt: Option<String> = self
-            .active_notes
+    ) -> Option<ClosedMatchSummary> {
+        let mid = self.active_match_id.clone()?;
+        let final_notes = self.active_notes.clone();
+        let notes_rev = self.notes_rev;
+        let notes_excerpt: Option<String> = final_notes
             .as_deref()
             .map(|s| s.chars().take(600).collect());
         self.log_global(
@@ -799,7 +823,7 @@ impl MatchLedgerTracker {
                 "game_id": game_id,
                 "ended_match_id": mid,
                 "reason": reason,
-                "notes_rev": self.notes_rev,
+                "notes_rev": notes_rev,
                 "final_notes_excerpt": notes_excerpt,
                 "kpi": {
                     "ticks": kpi.ticks,
@@ -815,5 +839,11 @@ impl MatchLedgerTracker {
         self.active_notes = None;
         self.notes_rev = 0;
         self.non_match_streak = 0;
+        Some(ClosedMatchSummary {
+            match_id: mid,
+            reason: reason.to_string(),
+            final_notes,
+            notes_rev,
+        })
     }
 }

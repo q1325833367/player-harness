@@ -561,6 +561,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut turn_outcome = TurnCadenceOutcome::PassiveWait;
         let mut suggested_wait_ms: Option<u64> = None;
         let mut in_terminal_scene = false;
+        let mut match_just_closed = false;
+        let mut closed_match_kpi: Option<SessionKpiAccumulator> = None;
         let mut pending_control: Option<SessionControlCommand> = None;
 
         if let Some(ref current) = mounted {
@@ -657,13 +659,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reflected_in_terminal_scene = false;
                 session_kpi.reset_for_next_session();
             }
-            match_ledger.observe_scene(
+            if let Some(closed) = match_ledger.observe_scene(
                 &current.session.manifest.game_id,
                 active_scene_opt,
                 in_terminal_scene,
                 &cfg.stall_guard.active_gameplay_scenes,
                 &session_kpi,
-            );
+            ) {
+                match_just_closed = true;
+                closed_match_kpi = Some(session_kpi.clone());
+                current.session.set_active_stance(None).await;
+                if let Some(ref notes) = closed.final_notes {
+                    let excerpt: String = notes.chars().take(500).collect();
+                    let summary = format!(
+                        "[Match {} ended ({}, notes_rev={})] {}",
+                        closed.match_id, closed.reason, closed.notes_rev, excerpt
+                    );
+                    if let Ok(mem) = player.memory.lock() {
+                        let _ = mem.save_memory_scoped(
+                            MemoryScope::Game(current.session.manifest.game_id.clone()),
+                            &current.session.manifest.game_id,
+                            MemoryLayer::Episodic,
+                            Provenance::SelfReflection,
+                            "match_summary",
+                            &summary,
+                            0.7,
+                        );
+                    }
+                }
+                tracing::info!(
+                    match_id = %closed.match_id,
+                    reason = %closed.reason,
+                    notes_rev = closed.notes_rev,
+                    "archived completed match to global_log and SQLite episodic ledger"
+                );
+                session_kpi.reset_for_next_session();
+            }
 
             let current_stance = current.session.active_stance().await;
             let (memories, active_playbooks) = {
@@ -1420,18 +1451,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // Run Slow-Brain reflective sleep consolidation non-blockingly ONCE per terminal scene
-        // (deduplicated via `reflected_in_terminal_scene`) or when out-of-game.
-        let should_reflect = mounted.is_none() || (in_terminal_scene && !reflected_in_terminal_scene);
+        // or completed match archive (deduplicated via `reflected_in_terminal_scene`) or when out-of-game.
+        let trigger_post_match_reflect = (in_terminal_scene || match_just_closed) && !reflected_in_terminal_scene;
+        let should_reflect = mounted.is_none() || trigger_post_match_reflect;
         if should_reflect
             && consolidating
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            if in_terminal_scene {
+            if trigger_post_match_reflect {
                 reflected_in_terminal_scene = true;
             }
+            let kpi_for_reflect = closed_match_kpi.as_ref().unwrap_or(&session_kpi);
             let refl_ctx = mounted.as_ref().map(|m| {
-                session_kpi
+                kpi_for_reflect
                     .build_reflection_context_for_config(&m.session.manifest, cfg.enable_playbooks)
             });
             let p_clone = player.clone();
@@ -1482,9 +1515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             && hint_ms > 0
             && matches!(
                 turn_outcome,
-                TurnCadenceOutcome::Productive
-                    | TurnCadenceOutcome::PassiveWait
-                    | TurnCadenceOutcome::ExplicitWait
+                TurnCadenceOutcome::Productive | TurnCadenceOutcome::PassiveWait
             )
         {
             hint_ms.clamp(active_ms, 15_000)
@@ -2540,12 +2571,40 @@ mod tests {
         assert_eq!(tracker.active_match_id(), Some(mid.as_str()));
         assert!(tracker.current_notes().unwrap().contains("Pentakill 5"));
 
-        // 4) Terminal post_match closes match, writes match_ended to global_log.jsonl, and clears active notes
-        tracker.observe_scene("com.tencent.jkchess", Some("post_match"), true, &active_scenes, &kpi);
+        // 4) VisionDirect mode (`post_match` reported as `"lobby"`): 1st non-match tick preserves
+        //    match so VLM can write final placement notes; 2nd consecutive non-match tick closes
+        //    Match 1 cleanly and returns ClosedMatchSummary for SQLite + reflection + KPI reset!
+        assert!(
+            tracker
+                .observe_scene("com.tencent.jkchess", Some("lobby"), false, &active_scenes, &kpi)
+                .is_none()
+        );
+        tracker.update_notes("Comp: Pentakill 5 | Finished 2nd | Lesson: scout earlier on 4-2");
+        let closed = tracker
+            .observe_scene("com.tencent.jkchess", Some("lobby"), false, &active_scenes, &kpi)
+            .expect("2nd consecutive non-match tick must close active match");
+        assert_eq!(closed.match_id, mid);
+        assert_eq!(closed.reason, "returned_to_non_match");
+        assert!(closed.final_notes.as_deref().unwrap().contains("Finished 2nd"));
         assert!(tracker.active_match_id().is_none());
         assert!(tracker.current_notes().is_none());
         let gtxt = std::fs::read_to_string(&global_log).unwrap();
-        assert!(gtxt.contains("match_started") && gtxt.contains("match_ended") && gtxt.contains("Pentakill 5"));
+        assert!(gtxt.contains("match_started") && gtxt.contains("match_ended") && gtxt.contains("Finished 2nd"));
+
+        // 4b) Entering Match 2 opens a distinct match_id with empty fresh notes
+        assert!(
+            tracker
+                .observe_scene("com.tencent.jkchess", Some("in_match"), false, &active_scenes, &kpi)
+                .is_none()
+        );
+        let mid2 = tracker.active_match_id().expect("match 2 opened").to_string();
+        assert_ne!(mid2, mid, "match 2 must have a distinct match_id");
+        assert!(tracker.current_notes().is_none());
+        let closed2 = tracker
+            .observe_scene("com.tencent.jkchess", Some("post_match"), true, &active_scenes, &kpi)
+            .expect("terminal_scene closes immediately");
+        assert_eq!(closed2.match_id, mid2);
+        assert_eq!(closed2.reason, "terminal_scene");
 
         // 5) hash_local_image_ref_fnv64 distinguishes updated JPEG frames for StallGuard
         let img_file = base.join("frame.jpg");
