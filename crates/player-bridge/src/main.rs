@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use harness_core::ogap::{
-    ActionExecutionStatus, ActionResultNotification, DecisionFrame, ERR_SESSION_EXPIRED,
-    METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin, ObserveParams,
-    OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
+    ActionExecutionStatus, ActionResultNotification, CancelParams, DecisionFrame,
+    ERR_SESSION_EXPIRED, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin,
+    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
     CancelToken, CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig,
@@ -470,6 +470,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut session_slow_usage = TokenUsage::default();
     let mut session_kpi = SessionKpiAccumulator::default();
+    let mut pending_kpi_handles: Vec<String> = Vec::new();
     let mut recent_action_outcomes: VecDeque<Value> = VecDeque::new();
     let default_log_parent = cfg
         .telemetry_log
@@ -644,6 +645,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .latest_event_phase_epoch
                     .fetch_max(ep, Ordering::Release);
             }
+            signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
             in_terminal_scene = active_scene_opt
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
             if in_terminal_scene {
@@ -658,6 +660,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // reset per-match KPIs so the next match's reflection starts clean.
                 reflected_in_terminal_scene = false;
                 session_kpi.reset_for_next_session();
+                pending_kpi_handles.clear();
             }
             if let Some(closed) = match_ledger.observe_scene(
                 &current.session.manifest.game_id,
@@ -694,6 +697,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "archived completed match to global_log and SQLite episodic ledger"
                 );
                 session_kpi.reset_for_next_session();
+                pending_kpi_handles.clear();
             }
 
             let current_stance = current.session.active_stance().await;
@@ -940,7 +944,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let delib_ms = delib_started.elapsed().as_millis() as u64;
                     if let Some(ref u) = resp.usage {
                         session_slow_usage.add_assign(u);
-                        session_kpi.slow_tokens_total = session_slow_usage.total_tokens;
+                        session_kpi.slow_tokens_total = session_kpi
+                            .slow_tokens_total
+                            .saturating_add(u.total_tokens);
                     }
                     tracing::info!(
                         tick,
@@ -1085,6 +1091,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match attempt_res {
                             Ok(res) => {
                                 session_kpi.actions_accepted += 1;
+                                pending_kpi_handles.push(res.action_handle.clone());
                                 accepted_handles
                                     .push((res.action_handle.clone(), act.action_name.clone()));
                                 accepted_args.push(act.args);
@@ -1222,7 +1229,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = &mut notified => {}
                     }
                 }
-                signals.tally_outcomes(&accepted_handles, &mut session_kpi);
+                // If we broke out of a `wait`-only settle early on an incoming OGAP wakeup/High
+                // event, explicitly cancel the still-sleeping plugin `wait` and await its
+                // `ActionResult` (<=200ms) so no zombie timer lingers and KPI accounting stays exact.
+                if wait_only_batch
+                    && !shutdown.load(Ordering::Acquire)
+                    && !signals.all_handles_settled(&accepted_handles)
+                {
+                    for (handle, _) in &accepted_handles {
+                        if signals.outcome_of(handle).is_none() {
+                            let _ = current
+                                .plugin
+                                .cancel(CancelParams {
+                                    session_id: current.session.session_id.clone(),
+                                    action_handle: handle.clone(),
+                                    reason: "early_wakeup_event".into(),
+                                })
+                                .await;
+                        }
+                    }
+                    let cancel_deadline =
+                        tokio::time::Instant::now() + Duration::from_millis(200);
+                    while !signals.all_handles_settled(&accepted_handles) {
+                        let now = tokio::time::Instant::now();
+                        if now >= cancel_deadline || shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let notified = signals.action_result_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if signals.all_handles_settled(&accepted_handles) {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(cancel_deadline - now) => { break; }
+                        }
+                    }
+                }
+                signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
                 for ((handle, act_name), act_args) in
                     accepted_handles.iter().zip(accepted_args.iter())
                 {
@@ -1368,11 +1414,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match cmd {
                 SessionControlCommand::Unmount { reason } => {
                     if let Some(m) = mounted.take() {
+                        signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
                         match_ledger.close_active_match(
                             &m.session.manifest.game_id,
                             &format!("unmount:{reason}"),
                             &session_kpi,
                         );
+                        pending_kpi_handles.clear();
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
                         signals.reset_for_new_session();
@@ -1395,11 +1443,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .is_some_and(|m| m.session.manifest.game_id == entry.game_id);
                             if !already_same {
                                 if let Some(prev) = mounted.take() {
+                                    signals.drain_pending_kpi(
+                                        &mut pending_kpi_handles,
+                                        &mut session_kpi,
+                                    );
                                     match_ledger.close_active_match(
                                         &prev.session.manifest.game_id,
                                         &format!("switch_to:{game_id}"),
                                         &session_kpi,
                                     );
+                                    pending_kpi_handles.clear();
                                     let _ = prev
                                         .session
                                         .graceful_disconnect(&format!("switch_to:{game_id}:{reason}"))
@@ -1432,6 +1485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         repeat_count = 0;
                                         reflected_in_terminal_scene = false;
                                         session_kpi.reset_for_next_session();
+                                        pending_kpi_handles.clear();
                                     }
                                     Err(e) => {
                                         tracing::warn!(%game_id, error = %e, "failed to mount cartridge");
@@ -1577,6 +1631,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(m) = mounted {
+        // Give any just-completed or canceled in-flight action_result notifications a brief
+        // drain window (<=150ms) so `global_log.jsonl` KPIs match telemetry 1:1 on exit.
+        if !pending_kpi_handles.is_empty() {
+            let drain_end = tokio::time::Instant::now() + Duration::from_millis(150);
+            loop {
+                signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
+                if pending_kpi_handles.is_empty() || tokio::time::Instant::now() >= drain_end {
+                    break;
+                }
+                let notified = signals.action_result_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
+                if pending_kpi_handles.is_empty() {
+                    break;
+                }
+                let rem = drain_end.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(rem) => { break; }
+                }
+            }
+        }
         // Avoid duplicate reflections on shutdown (or blocking Ctrl+C on an extra CLI call).
         if !reflected_in_terminal_scene
             && !shutdown.load(Ordering::Acquire)
@@ -1593,6 +1674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "process_exit"
         };
+        signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
         match_ledger.close_active_match(&m.session.manifest.game_id, reason, &session_kpi);
         let _ = m.session.graceful_disconnect(reason).await;
         m.notif_task.abort();
@@ -2625,6 +2707,83 @@ mod tests {
         let h2 = hash_local_image_ref_fnv64(Some(&iref)).unwrap();
         assert_ne!(h1, h2, "StallGuard image hash must change when frame bytes change");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round2_pending_kpi_drain_eliminates_early_wakeup_undercount_and_logs_interrupted() {
+        let signals = BridgeSignals::new();
+        let mut kpi = SessionKpiAccumulator::default();
+        let mut pending: Vec<String> = Vec::new();
+
+        // Simulate 3 accepted actions: 1 normal action (already completed), 1 wait (broken out
+        // early on wakeup -> interrupted shortly after), 1 delayed action (completes next tick).
+        for h in ["h_done", "h_wait_early", "h_late"] {
+            kpi.actions_accepted += 1;
+            pending.push(h.to_string());
+        }
+        signals.record_action_result(
+            "h_done".into(),
+            ActionExecutionStatus::Completed,
+            "ok".into(),
+        );
+
+        // Drain 1 (immediately after early-wakeup settle break): tallies h_done, retains unsettled
+        let d1 = signals.drain_pending_kpi(&mut pending, &mut kpi);
+        assert_eq!(d1, 1);
+        assert_eq!(kpi.actions_completed, 1);
+        assert_eq!(pending.len(), 2);
+
+        // Repeated drain while still unsettled MUST NOT double-count h_done
+        assert_eq!(signals.drain_pending_kpi(&mut pending, &mut kpi), 0);
+        assert_eq!(kpi.actions_completed, 1);
+
+        // Wait handle cancels/settles as Interrupted, late handle completes on next tick
+        signals.record_action_result(
+            "h_wait_early".into(),
+            ActionExecutionStatus::Interrupted,
+            "early_wakeup_event".into(),
+        );
+        signals.record_action_result(
+            "h_late".into(),
+            ActionExecutionStatus::Completed,
+            "ok".into(),
+        );
+        let d2 = signals.drain_pending_kpi(&mut pending, &mut kpi);
+        assert_eq!(d2, 2);
+        assert!(pending.is_empty());
+        assert_eq!(kpi.actions_accepted, 3);
+        assert_eq!(kpi.actions_completed, 2);
+        assert_eq!(kpi.actions_interrupted, 1);
+        assert_eq!(kpi.actions_failed, 0);
+        assert_eq!(
+            kpi.actions_accepted,
+            kpi.actions_completed + kpi.actions_failed + kpi.actions_interrupted
+        );
+
+        // Verify MatchLedgerTracker::close_active_match persists `actions_interrupted` in global_log
+        let base = std::env::temp_dir().join(format!(
+            "bridge_kpi_log_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let global_log = base.join("global_log.jsonl");
+        let mut tracker = MatchLedgerTracker::new(Some(base.join("matches")), Some(global_log.clone()));
+        let active_scenes = default_active_gameplay_scenes();
+        tracker.observe_scene("com.tencent.jkchess", Some("in_match"), false, &active_scenes, &kpi);
+        tracker.close_active_match("com.tencent.jkchess", "process_exit", &kpi);
+        let lines: Vec<Value> = std::fs::read_to_string(&global_log)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let ended = lines
+            .iter()
+            .find(|v| v["event"] == "match_ended")
+            .expect("match_ended entry");
+        assert_eq!(ended["payload"]["kpi"]["actions_accepted"], json!(3));
+        assert_eq!(ended["payload"]["kpi"]["actions_completed"], json!(2));
+        assert_eq!(ended["payload"]["kpi"]["actions_interrupted"], json!(1));
+        assert_eq!(ended["payload"]["kpi"]["actions_failed"], json!(0));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

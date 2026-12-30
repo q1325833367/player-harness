@@ -577,18 +577,40 @@ impl BridgeSignals {
         }
     }
 
-    pub fn tally_outcomes(&self, accepted: &[(String, String)], kpi: &mut SessionKpiAccumulator) {
-        let Ok(guard) = self.outcomes.lock() else {
-            return;
-        };
-        for (h, _) in accepted {
-            match guard.statuses.get(h).map(|r| &r.status) {
-                Some(ActionExecutionStatus::Completed) => kpi.actions_completed += 1,
-                Some(ActionExecutionStatus::Failed) => kpi.actions_failed += 1,
-                Some(ActionExecutionStatus::Interrupted) => kpi.actions_interrupted += 1,
-                None => {}
-            }
+    /// Drains every newly settled action handle from `pending_handles` into `kpi` exactly once,
+    /// retaining still-in-flight handles so early wakeups or settle timeouts never permanently
+    /// drop outcomes from `global_log.jsonl` / `ReflectionContext` KPIs.
+    pub fn drain_pending_kpi(
+        &self,
+        pending_handles: &mut Vec<String>,
+        kpi: &mut SessionKpiAccumulator,
+    ) -> usize {
+        if pending_handles.is_empty() {
+            return 0;
         }
+        let Ok(guard) = self.outcomes.lock() else {
+            return 0;
+        };
+        let mut drained = 0usize;
+        pending_handles.retain(|h| match guard.statuses.get(h).map(|r| &r.status) {
+            Some(ActionExecutionStatus::Completed) => {
+                kpi.actions_completed += 1;
+                drained += 1;
+                false
+            }
+            Some(ActionExecutionStatus::Failed) => {
+                kpi.actions_failed += 1;
+                drained += 1;
+                false
+            }
+            Some(ActionExecutionStatus::Interrupted) => {
+                kpi.actions_interrupted += 1;
+                drained += 1;
+                false
+            }
+            None => true,
+        });
+        drained
     }
 }
 
@@ -830,6 +852,7 @@ impl MatchLedgerTracker {
                     "actions_accepted": kpi.actions_accepted,
                     "actions_completed": kpi.actions_completed,
                     "actions_failed": kpi.actions_failed,
+                    "actions_interrupted": kpi.actions_interrupted,
                     "slow_tokens_total": kpi.slow_tokens_total,
                 }
             }),
