@@ -653,6 +653,52 @@ pub(crate) struct ClosedMatchSummary {
     pub notes_rev: u64,
 }
 
+/// Lifecycle transition produced by [`MatchLedgerTracker::observe_scene_transition`].
+#[derive(Debug, Clone)]
+pub(crate) enum MatchSceneTransition {
+    None,
+    Started,
+    Closed(ClosedMatchSummary),
+}
+
+/// Awaits settlement of any in-flight `pending_handles` for up to `max_wait`, draining each
+/// settled outcome into `kpi` exactly once so `global_log.jsonl` matches telemetry 1:1 across
+/// match-close, unmount, switch, and process-exit boundaries.
+pub(crate) async fn drain_pending_kpi_with_wait(
+    signals: &BridgeSignals,
+    pending_handles: &mut Vec<String>,
+    kpi: &mut SessionKpiAccumulator,
+    max_wait: std::time::Duration,
+) {
+    signals.drain_pending_kpi(pending_handles, kpi);
+    if pending_handles.is_empty() || max_wait.is_zero() {
+        return;
+    }
+    let drain_end = tokio::time::Instant::now() + max_wait;
+    loop {
+        signals.drain_pending_kpi(pending_handles, kpi);
+        if pending_handles.is_empty() || tokio::time::Instant::now() >= drain_end {
+            break;
+        }
+        let notified = signals.action_result_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        signals.drain_pending_kpi(pending_handles, kpi);
+        if pending_handles.is_empty() {
+            break;
+        }
+        let rem = drain_end.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(rem) => { break; }
+        }
+    }
+}
+
 /// Per-match rolling notebook (`notes.md`), single-match structured log (`match.jsonl`), and
 /// cross-match global log (`global_log.jsonl`) persisted atomically to disk.
 pub(crate) struct MatchLedgerTracker {
@@ -743,26 +789,58 @@ impl MatchLedgerTracker {
         }
     }
 
-    /// Updates match lifecycle from observed scene (`in_match*` opens a match; `terminal_scene`
-    /// or 2 consecutive `non_match`/`lobby` ticks closes and archives the completed match,
-    /// returning `Some(ClosedMatchSummary)` so the bridge can clear stance, persist a cross-match
-    /// episodic record, trigger reflection, and reset per-match KPIs).
-    /// Brief `"unknown"` / `"loading"` fade transitions NEVER prematurely close an active match!
-    pub fn observe_scene(
-        &mut self,
-        game_id: &str,
+    fn classify_scene_flags(
         active_scene: Option<&str>,
-        in_terminal_scene: bool,
         active_gameplay_scenes: &[String],
-        kpi: &SessionKpiAccumulator,
-    ) -> Option<ClosedMatchSummary> {
+    ) -> (bool, bool) {
         let is_gameplay = active_scene.is_some_and(|s| {
             s == "in_match"
                 || s == "augment_modal"
                 || s == "in_match_scout"
                 || active_gameplay_scenes.iter().any(|g| g == s)
         });
-        let is_transient_unknown = matches!(active_scene, None | Some("unknown") | Some("loading"));
+        let is_transient_unknown =
+            matches!(active_scene, None | Some("unknown") | Some("loading"));
+        (is_gameplay, is_transient_unknown)
+    }
+
+    /// True when the next [`observe_scene_transition`] call with these scene flags will close
+    /// the currently active match, allowing the caller to drain in-flight KPI handles first.
+    pub fn would_close_on_scene(
+        &self,
+        active_scene: Option<&str>,
+        in_terminal_scene: bool,
+        active_gameplay_scenes: &[String],
+    ) -> bool {
+        if self.active_match_id.is_none() {
+            return false;
+        }
+        let (is_gameplay, is_transient_unknown) =
+            Self::classify_scene_flags(active_scene, active_gameplay_scenes);
+        if is_gameplay {
+            false
+        } else if in_terminal_scene {
+            true
+        } else {
+            !is_transient_unknown && self.non_match_streak.saturating_add(1) >= 2
+        }
+    }
+
+    /// Updates match lifecycle from observed scene (`in_match*` opens a match and returns
+    /// [`MatchSceneTransition::Started`] so callers can reset pre-match lobby KPIs;
+    /// `terminal_scene` or 2 consecutive `non_match`/`lobby` ticks closes and archives the
+    /// completed match, returning [`MatchSceneTransition::Closed`]).
+    /// Brief `"unknown"` / `"loading"` fade transitions NEVER prematurely close an active match!
+    pub fn observe_scene_transition(
+        &mut self,
+        game_id: &str,
+        active_scene: Option<&str>,
+        in_terminal_scene: bool,
+        active_gameplay_scenes: &[String],
+        kpi: &SessionKpiAccumulator,
+    ) -> MatchSceneTransition {
+        let (is_gameplay, is_transient_unknown) =
+            Self::classify_scene_flags(active_scene, active_gameplay_scenes);
 
         if is_gameplay {
             self.non_match_streak = 0;
@@ -785,23 +863,47 @@ impl MatchLedgerTracker {
                     "match_started",
                     json!({ "game_id": game_id, "scene": active_scene }),
                 );
+                return MatchSceneTransition::Started;
             }
-            None
+            MatchSceneTransition::None
         } else if self.active_match_id.is_some() {
             if in_terminal_scene {
                 self.close_active_match(game_id, "terminal_scene", kpi)
+                    .map_or(MatchSceneTransition::None, MatchSceneTransition::Closed)
             } else if !is_transient_unknown {
                 self.non_match_streak = self.non_match_streak.saturating_add(1);
                 if self.non_match_streak >= 2 {
                     self.close_active_match(game_id, "returned_to_non_match", kpi)
+                        .map_or(MatchSceneTransition::None, MatchSceneTransition::Closed)
                 } else {
-                    None
+                    MatchSceneTransition::None
                 }
             } else {
-                None
+                MatchSceneTransition::None
             }
         } else {
-            None
+            MatchSceneTransition::None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn observe_scene(
+        &mut self,
+        game_id: &str,
+        active_scene: Option<&str>,
+        in_terminal_scene: bool,
+        active_gameplay_scenes: &[String],
+        kpi: &SessionKpiAccumulator,
+    ) -> Option<ClosedMatchSummary> {
+        match self.observe_scene_transition(
+            game_id,
+            active_scene,
+            in_terminal_scene,
+            active_gameplay_scenes,
+            kpi,
+        ) {
+            MatchSceneTransition::Closed(closed) => Some(closed),
+            MatchSceneTransition::None | MatchSceneTransition::Started => None,
         }
     }
 

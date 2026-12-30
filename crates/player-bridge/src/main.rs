@@ -30,11 +30,12 @@ use harness_core::{
     SlowBrainResponse, TelemetryKind, TelemetrySink, TokenUsage, UntrustedSnippet,
 };
 use loop_helpers::{
-    BridgeSignals, MatchLedgerTracker, ReconnectState, SessionKpiAccumulator, TurnCadenceOutcome,
-    build_compact_action_specs, build_deliberation_query_hint, canonicalize_meta_for_stall_guard,
-    compute_cadence_sleep_ms, compute_settle_budget_ms_with_args, filter_valid_playbooks_for_scene,
-    hash_local_image_ref_fnv64, is_retryable_act_error, is_transient_display_paused_error,
-    should_reset_terminal_reflection, validate_playbook_steps,
+    BridgeSignals, MatchLedgerTracker, MatchSceneTransition, ReconnectState, SessionKpiAccumulator,
+    TurnCadenceOutcome, build_compact_action_specs, build_deliberation_query_hint,
+    canonicalize_meta_for_stall_guard, compute_cadence_sleep_ms,
+    compute_settle_budget_ms_with_args, drain_pending_kpi_with_wait,
+    filter_valid_playbooks_for_scene, hash_local_image_ref_fnv64, is_retryable_act_error,
+    is_transient_display_paused_error, should_reset_terminal_reflection, validate_playbook_steps,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -662,42 +663,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 session_kpi.reset_for_next_session();
                 pending_kpi_handles.clear();
             }
-            if let Some(closed) = match_ledger.observe_scene(
+            if !pending_kpi_handles.is_empty()
+                && match_ledger.would_close_on_scene(
+                    active_scene_opt,
+                    in_terminal_scene,
+                    &cfg.stall_guard.active_gameplay_scenes,
+                )
+            {
+                drain_pending_kpi_with_wait(
+                    &signals,
+                    &mut pending_kpi_handles,
+                    &mut session_kpi,
+                    Duration::from_millis(150),
+                )
+                .await;
+            }
+            match match_ledger.observe_scene_transition(
                 &current.session.manifest.game_id,
                 active_scene_opt,
                 in_terminal_scene,
                 &cfg.stall_guard.active_gameplay_scenes,
                 &session_kpi,
             ) {
-                match_just_closed = true;
-                closed_match_kpi = Some(session_kpi.clone());
-                current.session.set_active_stance(None).await;
-                if let Some(ref notes) = closed.final_notes {
-                    let excerpt: String = notes.chars().take(500).collect();
-                    let summary = format!(
-                        "[Match {} ended ({}, notes_rev={})] {}",
-                        closed.match_id, closed.reason, closed.notes_rev, excerpt
-                    );
-                    if let Ok(mem) = player.memory.lock() {
-                        let _ = mem.save_memory_scoped(
-                            MemoryScope::Game(current.session.manifest.game_id.clone()),
-                            &current.session.manifest.game_id,
-                            MemoryLayer::Episodic,
-                            Provenance::SelfReflection,
-                            "match_summary",
-                            &summary,
-                            0.7,
-                        );
-                    }
+                MatchSceneTransition::Started => {
+                    // Start per-match KPIs clean on match entry so pre-match lobby ticks,
+                    // queue clicks, and tokens never contaminate `global_log.jsonl` match KPIs.
+                    session_kpi.reset_for_next_session();
+                    session_kpi.ticks = 1;
+                    pending_kpi_handles.clear();
                 }
-                tracing::info!(
-                    match_id = %closed.match_id,
-                    reason = %closed.reason,
-                    notes_rev = closed.notes_rev,
-                    "archived completed match to global_log and SQLite episodic ledger"
-                );
-                session_kpi.reset_for_next_session();
-                pending_kpi_handles.clear();
+                MatchSceneTransition::Closed(closed) => {
+                    match_just_closed = true;
+                    closed_match_kpi = Some(session_kpi.clone());
+                    current.session.set_active_stance(None).await;
+                    if let Some(ref notes) = closed.final_notes {
+                        let excerpt: String = notes.chars().take(500).collect();
+                        let summary = format!(
+                            "[Match {} ended ({}, notes_rev={})] {}",
+                            closed.match_id, closed.reason, closed.notes_rev, excerpt
+                        );
+                        if let Ok(mem) = player.memory.lock() {
+                            let _ = mem.save_memory_scoped(
+                                MemoryScope::Game(current.session.manifest.game_id.clone()),
+                                &current.session.manifest.game_id,
+                                MemoryLayer::Episodic,
+                                Provenance::SelfReflection,
+                                "match_summary",
+                                &summary,
+                                0.7,
+                            );
+                        }
+                    }
+                    tracing::info!(
+                        match_id = %closed.match_id,
+                        reason = %closed.reason,
+                        notes_rev = closed.notes_rev,
+                        "archived completed match to global_log and SQLite episodic ledger"
+                    );
+                    session_kpi.reset_for_next_session();
+                    pending_kpi_handles.clear();
+                }
+                MatchSceneTransition::None => {}
             }
 
             let current_stance = current.session.active_stance().await;
@@ -1052,7 +1078,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    for act in resp.proposed_actions {
+                    let proposed_wait_only = !resp.proposed_actions.is_empty()
+                        && resp.proposed_actions.iter().all(|a| a.action_name == "wait");
+                    let actions_to_dispatch = if proposed_wait_only
+                        && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen
+                    {
+                        tracing::info!(
+                            tick,
+                            dropped_waits = resp.proposed_actions.len(),
+                            "skipping stale wait-only batch because OGAP wakeup event arrived during deliberation"
+                        );
+                        Vec::new()
+                    } else {
+                        resp.proposed_actions
+                    };
+
+                    for act in actions_to_dispatch {
                         action_sig.push_str(&act.action_name);
                         if !act.args.is_empty() {
                             action_sig.push(':');
@@ -1155,7 +1196,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !accepted_handles.is_empty() {
                 let post_act_high_event_gen =
                     signals.high_urgency_event_gen.load(Ordering::Acquire);
-                let post_act_any_event_gen = signals.event_gen.load(Ordering::Acquire);
                 let wait_only_batch = accepted_handles.iter().all(|(_, name)| name == "wait");
                 let budget_ms = compute_settle_budget_ms_with_args(
                     &current.session.manifest,
@@ -1184,7 +1224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     if wait_only_batch
-                        && signals.event_gen.load(Ordering::Acquire) != post_act_any_event_gen
+                        && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen
                     {
                         tracing::info!("breaking wait settle early on incoming OGAP wakeup event");
                         break;
@@ -1210,7 +1250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         || signals.high_urgency_event_gen.load(Ordering::Acquire)
                             != post_act_high_event_gen
                         || (wait_only_batch
-                            && signals.event_gen.load(Ordering::Acquire) != post_act_any_event_gen)
+                            && signals.event_gen.load(Ordering::Acquire) != tick_obs_event_gen)
                     {
                         break;
                     }
@@ -1229,15 +1269,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = &mut notified => {}
                     }
                 }
-                // If we broke out of a `wait`-only settle early on an incoming OGAP wakeup/High
-                // event, explicitly cancel the still-sleeping plugin `wait` and await its
-                // `ActionResult` (<=200ms) so no zombie timer lingers and KPI accounting stays exact.
-                if wait_only_batch
-                    && !shutdown.load(Ordering::Acquire)
-                    && !signals.all_handles_settled(&accepted_handles)
-                {
-                    for (handle, _) in &accepted_handles {
-                        if signals.outcome_of(handle).is_none() {
+                // If settle broke early (whether a `wait`-only batch on any wakeup OR a mixed
+                // batch like `[tap_norm, wait(1500)]` on a High-urgency event), explicitly cancel
+                // every unsettled `"wait"` handle via `ogap/cancel` and await its `ActionResult`
+                // (<=200ms) so no zombie timer lingers and KPI accounting stays exact.
+                if !shutdown.load(Ordering::Acquire) {
+                    let unsettled_waits: Vec<(String, String)> = accepted_handles
+                        .iter()
+                        .filter(|(h, name)| name == "wait" && signals.outcome_of(h).is_none())
+                        .cloned()
+                        .collect();
+                    if !unsettled_waits.is_empty() {
+                        for (handle, _) in &unsettled_waits {
                             let _ = current
                                 .plugin
                                 .cancel(CancelParams {
@@ -1247,24 +1290,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 })
                                 .await;
                         }
-                    }
-                    let cancel_deadline =
-                        tokio::time::Instant::now() + Duration::from_millis(200);
-                    while !signals.all_handles_settled(&accepted_handles) {
-                        let now = tokio::time::Instant::now();
-                        if now >= cancel_deadline || shutdown.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let notified = signals.action_result_notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if signals.all_handles_settled(&accepted_handles) {
-                            break;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = &mut notified => {}
-                            _ = tokio::time::sleep(cancel_deadline - now) => { break; }
+                        let cancel_deadline =
+                            tokio::time::Instant::now() + Duration::from_millis(200);
+                        while !signals.all_handles_settled(&unsettled_waits) {
+                            let now = tokio::time::Instant::now();
+                            if now >= cancel_deadline || shutdown.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let notified = signals.action_result_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if signals.all_handles_settled(&unsettled_waits) {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = &mut notified => {}
+                                _ = tokio::time::sleep(cancel_deadline - now) => { break; }
+                            }
                         }
                     }
                 }
@@ -1414,13 +1457,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             match cmd {
                 SessionControlCommand::Unmount { reason } => {
                     if let Some(m) = mounted.take() {
-                        signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
+                        drain_pending_kpi_with_wait(
+                            &signals,
+                            &mut pending_kpi_handles,
+                            &mut session_kpi,
+                            Duration::from_millis(150),
+                        )
+                        .await;
                         match_ledger.close_active_match(
                             &m.session.manifest.game_id,
                             &format!("unmount:{reason}"),
                             &session_kpi,
                         );
                         pending_kpi_handles.clear();
+                        session_kpi.reset_for_next_session();
                         let _ = m.session.graceful_disconnect(&reason).await;
                         m.notif_task.abort();
                         signals.reset_for_new_session();
@@ -1443,10 +1493,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .is_some_and(|m| m.session.manifest.game_id == entry.game_id);
                             if !already_same {
                                 if let Some(prev) = mounted.take() {
-                                    signals.drain_pending_kpi(
+                                    drain_pending_kpi_with_wait(
+                                        &signals,
                                         &mut pending_kpi_handles,
                                         &mut session_kpi,
-                                    );
+                                        Duration::from_millis(150),
+                                    )
+                                    .await;
                                     match_ledger.close_active_match(
                                         &prev.session.manifest.game_id,
                                         &format!("switch_to:{game_id}"),
@@ -1633,31 +1686,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(m) = mounted {
         // Give any just-completed or canceled in-flight action_result notifications a brief
         // drain window (<=150ms) so `global_log.jsonl` KPIs match telemetry 1:1 on exit.
-        if !pending_kpi_handles.is_empty() {
-            let drain_end = tokio::time::Instant::now() + Duration::from_millis(150);
-            loop {
-                signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
-                if pending_kpi_handles.is_empty() || tokio::time::Instant::now() >= drain_end {
-                    break;
-                }
-                let notified = signals.action_result_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
-                if pending_kpi_handles.is_empty() {
-                    break;
-                }
-                let rem = drain_end.saturating_duration_since(tokio::time::Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep(rem) => { break; }
-                }
-            }
-        }
+        drain_pending_kpi_with_wait(
+            &signals,
+            &mut pending_kpi_handles,
+            &mut session_kpi,
+            Duration::from_millis(150),
+        )
+        .await;
         // Avoid duplicate reflections on shutdown (or blocking Ctrl+C on an extra CLI call).
         if !reflected_in_terminal_scene
             && !shutdown.load(Ordering::Acquire)
@@ -2784,6 +2819,122 @@ mod tests {
         assert_eq!(ended["payload"]["kpi"]["actions_completed"], json!(2));
         assert_eq!(ended["payload"]["kpi"]["actions_interrupted"], json!(1));
         assert_eq!(ended["payload"]["kpi"]["actions_failed"], json!(0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn round2_audit_match_start_resets_lobby_kpi_and_close_drains_late_results() {
+        let base = std::env::temp_dir().join(format!(
+            "bridge_audit_kpi_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let global_log = base.join("global_log.jsonl");
+        let mut tracker = MatchLedgerTracker::new(Some(base.join("matches")), Some(global_log.clone()));
+        let active_scenes = default_active_gameplay_scenes();
+        let signals = BridgeSignals::new();
+        let mut pending: Vec<String> = Vec::new();
+        let mut kpi = SessionKpiAccumulator {
+            ticks: 13,
+            actions_accepted: 9,
+            actions_completed: 9,
+            slow_tokens_total: 29_730,
+            ..Default::default()
+        };
+
+        // Lobby ticks stay None and do NOT open a match
+        assert!(matches!(
+            tracker.observe_scene_transition(
+                "com.tencent.jkchess",
+                Some("lobby"),
+                false,
+                &active_scenes,
+                &kpi,
+            ),
+            MatchSceneTransition::None
+        ));
+
+        // Transitioning into in_match returns `Started` so bridge resets lobby KPI cleanly
+        assert!(matches!(
+            tracker.observe_scene_transition(
+                "com.tencent.jkchess",
+                Some("in_match"),
+                false,
+                &active_scenes,
+                &kpi,
+            ),
+            MatchSceneTransition::Started
+        ));
+        kpi.reset_for_next_session();
+        kpi.ticks = 1;
+        pending.clear();
+
+        // Execute 2 in-match actions: 1 completed immediately, 1 arrives 30ms later during match close
+        kpi.actions_accepted += 2;
+        kpi.slow_tokens_total = kpi.slow_tokens_total.saturating_add(12_000);
+        pending.push("m_done".into());
+        pending.push("m_late".into());
+        signals.record_action_result(
+            "m_done".into(),
+            ActionExecutionStatus::Completed,
+            "ok".into(),
+        );
+        signals.drain_pending_kpi(&mut pending, &mut kpi);
+        assert_eq!(pending.len(), 1);
+
+        // 1st lobby tick MUST NOT trigger `would_close_on_scene`; 2nd MUST!
+        assert!(!tracker.would_close_on_scene(Some("unknown"), false, &active_scenes));
+        assert!(!tracker.would_close_on_scene(Some("lobby"), false, &active_scenes));
+        assert!(matches!(
+            tracker.observe_scene_transition(
+                "com.tencent.jkchess",
+                Some("lobby"),
+                false,
+                &active_scenes,
+                &kpi,
+            ),
+            MatchSceneTransition::None
+        ));
+        assert!(tracker.would_close_on_scene(Some("lobby"), false, &active_scenes));
+
+        // Spawn late action_result 30ms from now -> drain_pending_kpi_with_wait captures it before close!
+        let sig_bg = signals.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sig_bg.record_action_result(
+                "m_late".into(),
+                ActionExecutionStatus::Interrupted,
+                "early_wakeup_event".into(),
+            );
+        });
+        drain_pending_kpi_with_wait(&signals, &mut pending, &mut kpi, Duration::from_millis(150))
+            .await;
+        assert!(pending.is_empty());
+
+        let closed = tracker.observe_scene_transition(
+            "com.tencent.jkchess",
+            Some("lobby"),
+            false,
+            &active_scenes,
+            &kpi,
+        );
+        assert!(matches!(closed, MatchSceneTransition::Closed(_)));
+
+        let lines: Vec<Value> = std::fs::read_to_string(&global_log)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let ended = lines
+            .iter()
+            .find(|v| v["event"] == "match_ended")
+            .expect("match_ended entry");
+        // Strictly in-match KPI only (zero lobby leakage) and 2/2 handles reconciled!
+        assert_eq!(ended["payload"]["kpi"]["ticks"], json!(1));
+        assert_eq!(ended["payload"]["kpi"]["actions_accepted"], json!(2));
+        assert_eq!(ended["payload"]["kpi"]["actions_completed"], json!(1));
+        assert_eq!(ended["payload"]["kpi"]["actions_interrupted"], json!(1));
+        assert_eq!(ended["payload"]["kpi"]["actions_failed"], json!(0));
+        assert_eq!(ended["payload"]["kpi"]["slow_tokens_total"], json!(12_000));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
