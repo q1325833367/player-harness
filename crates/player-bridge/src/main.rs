@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use harness_core::ogap::{
     ActionExecutionStatus, ActionResultNotification, CancelParams, DecisionFrame,
-    ERR_SESSION_EXPIRED, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT, MockOgapPlugin,
-    ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
+    ERR_SESSION_EXPIRED, ImageRef, METHOD_ACTION_RESULT, METHOD_DECISION_FRAME, METHOD_EVENT,
+    MockOgapPlugin, ObserveParams, OgapPlugin, PlayerAuth, PlayerAuthKind, WsOgapPluginClient,
 };
 use harness_core::{
     CancelToken, CandidateKind, CartridgeCatalog, CartridgeEntry, ChannelsConfig, CliRpcConfig,
@@ -172,6 +172,8 @@ struct PlayerBridgeConfig {
     stall_guard: StallGuardConfig,
     slow_brain: SlowBrainSpec,
     #[serde(default)]
+    slow_brain_deep: Option<SlowBrainSpec>,
+    #[serde(default)]
     slow_brain_fallback: Option<SlowBrainSpec>,
     #[serde(default = "default_decision_spec")]
     decision_brain: DecisionBrainSpec,
@@ -182,6 +184,9 @@ struct PlayerBridgeConfig {
     /// Optional custom Player Sovereignty foundation rule (defaults to built-in `DEFAULT_PLAYER_FOUNDATION`).
     #[serde(default)]
     player_foundation: Option<String>,
+    /// Optional external UTF-8 file supplying the versioned player foundation (resolved relative to config dir first).
+    #[serde(default)]
+    player_foundation_file: Option<String>,
     /// Operator-whitelisted game cartridges available for autonomous login (`mount`), logout (`unmount`),
     /// and game switching (`switch`).
     #[serde(default)]
@@ -311,6 +316,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let plugin_ws_override = arg_value(&args, "--plugin-ws");
     let proxy_override = arg_value(&args, "--proxy");
     let test_brains = args.iter().any(|a| a == "--test-brains");
+    let eval_cases_path = arg_value(&args, "--eval-cases");
+    let eval_filter = arg_value(&args, "--eval-filter");
     let start_offline = args.iter().any(|a| a == "--start-offline");
     let max_ticks = arg_value(&args, "--max-ticks").and_then(|s| s.parse::<u64>().ok());
     let max_matches_override = arg_value(&args, "--max-matches").and_then(|s| s.parse::<u64>().ok());
@@ -327,6 +334,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("failed to read config `{config_path}`: {e}"))?;
     let cfg: PlayerBridgeConfig = serde_json::from_str(&raw_cfg)
         .map_err(|e| format!("invalid JSON in `{config_path}`: {e}"))?;
+    let effective_foundation = resolve_player_foundation(&cfg, Path::new(&config_path))
+        .map_err(|e| format!("failed to resolve player foundation: {e}"))?;
+    if let Some(ref fpath) = cfg.player_foundation_file {
+        tracing::info!(file = %fpath, chars = effective_foundation.as_ref().map_or(0, String::len), "loaded versioned player_foundation_file");
+    }
 
     let resolved_proxy = proxy_override
         .or(cfg.proxy_url.clone())
@@ -341,15 +353,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let primary_slow = build_slow_brain(cfg.slow_brain.clone(), resolved_proxy.as_deref());
-    let reflection_slow = build_slow_brain(cfg.slow_brain, resolved_proxy.as_deref());
-    let slow_brain: Arc<dyn SlowBrainProvider> = match cfg.slow_brain_fallback {
+    let reflection_slow = build_slow_brain(cfg.slow_brain.clone(), resolved_proxy.as_deref());
+    let slow_brain: Arc<dyn SlowBrainProvider> = match cfg.slow_brain_fallback.clone() {
         Some(fb) => Arc::new(FallbackSlowBrain::new(
             primary_slow,
             build_slow_brain(fb, resolved_proxy.as_deref()),
         )),
         None => primary_slow,
     };
+    let slow_brain_deep: Option<Arc<dyn SlowBrainProvider>> = cfg.slow_brain_deep.clone().map(|ds| {
+        let deep = build_slow_brain(ds, resolved_proxy.as_deref());
+        Arc::new(FallbackSlowBrain::new(deep, slow_brain.clone())) as Arc<dyn SlowBrainProvider>
+    });
+    if slow_brain_deep.is_some() {
+        tracing::info!("tiered slow_brain_deep provider enabled for high_stakes/modal turns");
+    }
     let decision_brain = build_decision_brain(cfg.decision_brain, resolved_proxy.as_deref());
+
+    if let Some(ref ep) = eval_cases_path {
+        let failed = run_eval_cases(
+            Path::new(ep),
+            eval_filter.as_deref(),
+            &cfg.player_id,
+            effective_foundation.as_deref(),
+            slow_brain.as_ref(),
+            slow_brain_deep.as_deref(),
+        )
+        .await?;
+        if failed > 0 {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     if test_brains {
         run_brain_self_test(&cfg.player_id, slow_brain.as_ref(), decision_brain.as_ref()).await?;
@@ -873,9 +908,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .map(|a| a.name.clone())
                     .collect(),
-                player_foundation: cfg.player_foundation.clone(),
+                player_foundation: effective_foundation.clone(),
                 image_refs: obs.image_ref.into_iter().collect(),
             };
+            let use_deep_brain = slow_brain_deep.is_some() && should_use_deep_brain(&obs.trusted_meta);
 
             let delib_started = Instant::now();
             let pre_delib_high_gen = signals.high_urgency_event_gen.load(Ordering::Acquire);
@@ -943,7 +979,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     })
                 };
-                let res = slow_brain
+                let active_slow: &dyn SlowBrainProvider = if use_deep_brain
+                    && let Some(ref deep) = slow_brain_deep
+                {
+                    deep.as_ref()
+                } else {
+                    slow_brain.as_ref()
+                };
+                let res = active_slow
                     .deliberate_cancellable(&req, Some(&cancel_token))
                     .await;
                 relay_done.store(true, Ordering::Release);
@@ -1421,7 +1464,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 untrusted_inputs: vec![],
                 memory_excerpts: memories,
                 available_actions: vec![],
-                player_foundation: cfg.player_foundation.clone(),
+                player_foundation: effective_foundation.clone(),
                 image_refs: vec![],
             };
             let delib_started = Instant::now();
@@ -2203,8 +2246,371 @@ struct PostTurnSleepInput {
     idle_ms: u64,
 }
 
+fn resolve_player_foundation(
+    cfg: &PlayerBridgeConfig,
+    config_path: &Path,
+) -> Result<Option<String>, String> {
+    if let Some(ref raw_path) = cfg.player_foundation_file {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("player_foundation_file is empty".into());
+        }
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            let rel_to_cfg = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&candidate));
+            match rel_to_cfg {
+                Some(p) if p.exists() => p,
+                _ => candidate,
+            }
+        };
+        let content = std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
+        if content.trim().is_empty() {
+            return Err(format!("`{}` is empty", resolved.display()));
+        }
+        return Ok(Some(content));
+    }
+    Ok(cfg.player_foundation.clone())
+}
+
+fn should_use_deep_brain(trusted_meta: &Map<String, Value>) -> bool {
+    if trusted_meta.get("high_stakes").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    trusted_meta.get("active_modal").is_some_and(|v| {
+        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+    })
+}
+
 fn should_count_closed_match(ticks: u64, notes_rev: u64) -> bool {
-    ticks >= 5 || notes_rev > 0
+    ticks >= 5 || (ticks >= 2 && notes_rev > 0)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct EvalSuite {
+    #[serde(default)]
+    action_specs: Option<Value>,
+    cases: Vec<EvalCase>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct EvalCase {
+    id: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    game_id: Option<String>,
+    #[serde(default)]
+    image_path: Option<String>,
+    #[serde(default)]
+    trusted_meta: Map<String, Value>,
+    #[serde(default)]
+    match_notes: Option<String>,
+    available_actions: Vec<String>,
+    expect: EvalExpectations,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ActionArgRule {
+    action: String,
+    arg: String,
+    #[serde(default)]
+    eq: Option<Value>,
+    #[serde(default)]
+    gt: Option<f64>,
+    #[serde(default)]
+    lt: Option<f64>,
+    #[serde(default)]
+    in_values: Option<Vec<Value>>,
+    #[serde(default)]
+    non_empty: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct EvalExpectations {
+    #[serde(default)]
+    must_include_any_action: Vec<String>,
+    #[serde(default)]
+    must_not_include_actions: Vec<String>,
+    #[serde(default)]
+    require_action_args: Vec<ActionArgRule>,
+    #[serde(default)]
+    forbid_action_args: Vec<ActionArgRule>,
+    #[serde(default)]
+    min_actions: Option<usize>,
+    #[serde(default)]
+    max_actions: Option<usize>,
+    #[serde(default)]
+    thought_or_notes_contains_any: Vec<String>,
+}
+
+fn action_arg_matches_rule(args: &Map<String, Value>, rule: &ActionArgRule) -> bool {
+    let Some(val) = args.get(&rule.arg) else {
+        return false;
+    };
+    if let Some(ref expected) = rule.eq
+        && val != expected
+    {
+        return false;
+    }
+    if let Some(min_excl) = rule.gt
+        && !val.as_f64().is_some_and(|n| n > min_excl)
+    {
+        return false;
+    }
+    if let Some(max_excl) = rule.lt
+        && !val.as_f64().is_some_and(|n| n < max_excl)
+    {
+        return false;
+    }
+    if let Some(ref allowed) = rule.in_values
+        && !allowed.contains(val)
+    {
+        return false;
+    }
+    if let Some(must_be_non_empty) = rule.non_empty {
+        let is_non_empty = match val {
+            Value::Array(a) => !a.is_empty(),
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Object(m) => !m.is_empty(),
+            Value::Null => false,
+            _ => true,
+        };
+        if is_non_empty != must_be_non_empty {
+            return false;
+        }
+    }
+    true
+}
+
+fn evaluate_case_assertions(expect: &EvalExpectations, resp: &SlowBrainResponse) -> Vec<String> {
+    let mut failures = Vec::new();
+    let act_names: Vec<&str> = resp
+        .proposed_actions
+        .iter()
+        .map(|a| a.action_name.as_str())
+        .collect();
+
+    if let Some(min_a) = expect.min_actions
+        && resp.proposed_actions.len() < min_a
+    {
+        failures.push(format!(
+            "expected at least {min_a} actions, got {}",
+            resp.proposed_actions.len()
+        ));
+    }
+    if let Some(max_a) = expect.max_actions
+        && resp.proposed_actions.len() > max_a
+    {
+        failures.push(format!(
+            "expected at most {max_a} actions, got {}",
+            resp.proposed_actions.len()
+        ));
+    }
+    if !expect.must_include_any_action.is_empty()
+        && !act_names
+            .iter()
+            .any(|name| expect.must_include_any_action.iter().any(|w| w == name))
+    {
+        failures.push(format!(
+            "missing any required action from {:?}; got {:?}",
+            expect.must_include_any_action, act_names
+        ));
+    }
+    for banned in &expect.must_not_include_actions {
+        if act_names.iter().any(|name| name == banned) {
+            failures.push(format!("proposed forbidden action `{banned}`"));
+        }
+    }
+    for rule in &expect.require_action_args {
+        let matched = resp.proposed_actions.iter().any(|a| {
+            a.action_name == rule.action && action_arg_matches_rule(&a.args, rule)
+        });
+        if !matched {
+            failures.push(format!(
+                "no `{}` action satisfied required arg rule `{}`",
+                rule.action, rule.arg
+            ));
+        }
+    }
+    for rule in &expect.forbid_action_args {
+        if let Some(hit) = resp.proposed_actions.iter().find(|a| {
+            a.action_name == rule.action && action_arg_matches_rule(&a.args, rule)
+        }) {
+            failures.push(format!(
+                "action `{}` violated forbid rule on `{}` with args {}",
+                hit.action_name,
+                rule.arg,
+                Value::Object(hit.args.clone())
+            ));
+        }
+    }
+    if !expect.thought_or_notes_contains_any.is_empty() {
+        let hay = format!(
+            "{}\n{}",
+            resp.thought_summary,
+            resp.match_notes.as_deref().unwrap_or("")
+        )
+        .to_lowercase();
+        let hit = expect
+            .thought_or_notes_contains_any
+            .iter()
+            .any(|needle| hay.contains(&needle.to_lowercase()));
+        if !hit {
+            failures.push(format!(
+                "thought/notes missing any keyword from {:?}",
+                expect.thought_or_notes_contains_any
+            ));
+        }
+    }
+    failures
+}
+
+async fn run_eval_cases(
+    eval_path: &Path,
+    filter: Option<&str>,
+    player_id: &str,
+    foundation: Option<&str>,
+    fast_brain: &dyn SlowBrainProvider,
+    deep_brain: Option<&dyn SlowBrainProvider>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let raw = std::fs::read_to_string(eval_path)
+        .map_err(|e| format!("failed to read eval suite `{}`: {e}", eval_path.display()))?;
+    let suite: EvalSuite = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in eval suite `{}`: {e}", eval_path.display()))?;
+    let base_dir = eval_path.parent().unwrap_or_else(|| Path::new("."));
+    let selected: Vec<&EvalCase> = suite
+        .cases
+        .iter()
+        .filter(|c| filter.is_none_or(|f| c.id.contains(f) || c.description.contains(f)))
+        .collect();
+    if selected.is_empty() {
+        return Err("no eval cases matched selection".into());
+    }
+
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut total_tokens = 0u64;
+    for case in selected {
+        let image_refs = if let Some(ref rel_img) = case.image_path {
+            let img_p = PathBuf::from(rel_img);
+            let resolved_img = if img_p.is_absolute() {
+                img_p
+            } else {
+                base_dir.join(img_p)
+            };
+            let abs = std::fs::canonicalize(&resolved_img).map_err(|e| {
+                format!(
+                    "case `{}` missing image `{}`: {e}",
+                    case.id,
+                    resolved_img.display()
+                )
+            })?;
+            let mime = if abs
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            vec![ImageRef {
+                uri: abs.to_string_lossy().into_owned(),
+                mime: mime.into(),
+                width: 1920,
+                height: 1092,
+                expires_at: Utc::now() + chrono::Duration::minutes(10),
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let mut trusted_ctx = json!({
+            "mode": "in_game",
+            "game_id": case.game_id.as_deref().unwrap_or("eval_game"),
+            "channel": "screen_state",
+            "state_version": 1,
+            "trusted_meta": case.trusted_meta,
+        });
+        if let Some(ref specs) = suite.action_specs
+            && let Some(obj) = trusted_ctx.as_object_mut()
+        {
+            obj.insert("action_specs".into(), specs.clone());
+        }
+        if let Some(ref notes) = case.match_notes
+            && let Some(obj) = trusted_ctx.as_object_mut()
+        {
+            obj.insert("match_notes".into(), json!(notes));
+        }
+
+        let req = SlowBrainRequest {
+            player_id: player_id.to_string(),
+            game_id: case.game_id.clone(),
+            trigger_reason: format!("eval_{}", case.id),
+            trusted_context: trusted_ctx,
+            untrusted_inputs: vec![],
+            memory_excerpts: vec![],
+            available_actions: case.available_actions.clone(),
+            player_foundation: foundation.map(str::to_string),
+            image_refs,
+        };
+        let use_deep = deep_brain.is_some() && should_use_deep_brain(&case.trusted_meta);
+        let active_brain = if use_deep
+            && let Some(deep) = deep_brain
+        {
+            deep
+        } else {
+            fast_brain
+        };
+
+        let t0 = Instant::now();
+        match active_brain.deliberate_cancellable(&req, None).await {
+            Ok(resp) => {
+                let lat_ms = t0.elapsed().as_millis() as u64;
+                let toks = resp.usage.as_ref().map_or(0, |u| u.total_tokens);
+                total_tokens = total_tokens.saturating_add(toks);
+                let errs = evaluate_case_assertions(&case.expect, &resp);
+                let acts_s = serde_json::to_string(
+                    &resp
+                        .proposed_actions
+                        .iter()
+                        .map(|a| json!({ "action": a.action_name, "args": a.args }))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_default();
+                if errs.is_empty() {
+                    passed += 1;
+                    println!(
+                        "[PASS] {} ({}, deep={}, {}ms, {}tok) actions={} | thought={}",
+                        case.id, resp.provider_tag, use_deep, lat_ms, toks, acts_s, resp.thought_summary
+                    );
+                } else {
+                    failed += 1;
+                    println!(
+                        "[FAIL] {} ({}, deep={}, {}ms, {}tok) actions={} | thought={}",
+                        case.id, resp.provider_tag, use_deep, lat_ms, toks, acts_s, resp.thought_summary
+                    );
+                    for err in errs {
+                        println!("       - {err}");
+                    }
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("[FAIL] {} (brain error after {}ms): {e}", case.id, t0.elapsed().as_millis());
+            }
+        }
+    }
+    println!(
+        "EVAL SUMMARY: passed={passed} failed={failed} total={} total_tokens={total_tokens}",
+        passed + failed
+    );
+    Ok(failed)
 }
 
 fn compute_post_turn_sleep_ms(inp: PostTurnSleepInput) -> u64 {
@@ -3065,8 +3471,148 @@ mod tests {
     #[test]
     fn should_count_closed_match_filters_transient_flickers() {
         assert!(!should_count_closed_match(1, 0));
+        assert!(!should_count_closed_match(1, 1));
+        assert!(should_count_closed_match(2, 1));
         assert!(!should_count_closed_match(4, 0));
         assert!(should_count_closed_match(5, 0));
-        assert!(should_count_closed_match(1, 1));
+    }
+
+    #[test]
+    fn resolve_player_foundation_loads_file_and_fails_fast_when_missing() {
+        let base = std::env::temp_dir().join(format!("ph_found_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("player.json");
+        let rules_path = base.join("rules.md");
+        std::fs::write(&rules_path, "rule alpha\nrule beta").unwrap();
+
+        let make_cfg = |file_opt: Option<&str>, inline: Option<&str>| PlayerBridgeConfig {
+            player_id: "p1".into(),
+            auth: AuthSpec {
+                kind: PlayerAuthKind::PlayerCredentials,
+                account_id: "a1".into(),
+                secret_env: "MISSING_ENV".into(),
+            },
+            plugin_ws: None,
+            proxy_url: None,
+            proxy_url_env: None,
+            memory_db: None,
+            telemetry_log: None,
+            tick_interval_ms: 5000,
+            active_tick_interval_ms: None,
+            idle_tick_interval_ms: None,
+            stall_guard: StallGuardConfig::default(),
+            slow_brain: SlowBrainSpec::Mock {
+                thought: String::new(),
+            },
+            slow_brain_deep: None,
+            slow_brain_fallback: None,
+            decision_brain: DecisionBrainSpec::Disabled,
+            risk_governor: RiskGovernorConfig::default(),
+            channels: None,
+            player_foundation: inline.map(str::to_string),
+            player_foundation_file: file_opt.map(str::to_string),
+            cartridges: vec![],
+            initial_game_id: None,
+            enable_playbooks: false,
+            max_semantic_memories: 0,
+            max_episodic_memories: 1,
+            max_reflection_memories: 1,
+            match_log_dir: None,
+            global_log: None,
+            max_matches: None,
+        };
+
+        let ok = resolve_player_foundation(&make_cfg(Some("rules.md"), Some("stale")), &cfg_path)
+            .unwrap();
+        assert_eq!(ok.as_deref(), Some("rule alpha\nrule beta"));
+        assert!(resolve_player_foundation(&make_cfg(Some("missing.md"), Some("stale")), &cfg_path).is_err());
+        assert_eq!(
+            resolve_player_foundation(&make_cfg(None, Some("inline")), &cfg_path).unwrap().as_deref(),
+            Some("inline")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn should_use_deep_brain_routes_on_high_stakes_or_active_modal() {
+        let mut m = Map::new();
+        assert!(!should_use_deep_brain(&m));
+        m.insert("high_stakes".into(), json!(false));
+        assert!(!should_use_deep_brain(&m));
+        m.insert("high_stakes".into(), json!(true));
+        assert!(should_use_deep_brain(&m));
+        m.insert("high_stakes".into(), json!(false));
+        m.insert("active_modal".into(), json!("choice_3"));
+        assert!(should_use_deep_brain(&m));
+        m.insert("active_modal".into(), json!(""));
+        assert!(!should_use_deep_brain(&m));
+    }
+
+    #[test]
+    fn evaluate_case_assertions_checks_actions_args_and_forbids() {
+        let mut a1 = Map::new();
+        a1.insert("slot".into(), json!(6));
+        a1.insert("tags".into(), json!(["t1", "t2"]));
+        let resp = SlowBrainResponse {
+            thought_summary: "Choose alpha strategy carefully".into(),
+            proposed_actions: vec![harness_core::ProposedAction {
+                action_name: "alpha_action".into(),
+                args: a1,
+            }],
+            match_notes: Some("plan beta".into()),
+            ..Default::default()
+        };
+        let expect_ok = EvalExpectations {
+            must_include_any_action: vec!["alpha_action".into(), "other".into()],
+            must_not_include_actions: vec!["banned_action".into()],
+            require_action_args: vec![
+                ActionArgRule {
+                    action: "alpha_action".into(),
+                    arg: "slot".into(),
+                    eq: Some(json!(6)),
+                    gt: None,
+                    lt: None,
+                    in_values: None,
+                    non_empty: None,
+                },
+                ActionArgRule {
+                    action: "alpha_action".into(),
+                    arg: "tags".into(),
+                    eq: None,
+                    gt: None,
+                    lt: None,
+                    in_values: None,
+                    non_empty: Some(true),
+                },
+            ],
+            forbid_action_args: vec![ActionArgRule {
+                action: "alpha_action".into(),
+                arg: "slot".into(),
+                eq: None,
+                gt: Some(8.0),
+                lt: None,
+                in_values: None,
+                non_empty: None,
+            }],
+            min_actions: Some(1),
+            max_actions: Some(3),
+            thought_or_notes_contains_any: vec!["beta".into()],
+        };
+        assert!(evaluate_case_assertions(&expect_ok, &resp).is_empty());
+
+        let expect_fail = EvalExpectations {
+            must_not_include_actions: vec!["alpha_action".into()],
+            forbid_action_args: vec![ActionArgRule {
+                action: "alpha_action".into(),
+                arg: "slot".into(),
+                eq: None,
+                gt: Some(4.0),
+                lt: None,
+                in_values: None,
+                non_empty: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(evaluate_case_assertions(&expect_fail, &resp).len(), 2);
     }
 }
