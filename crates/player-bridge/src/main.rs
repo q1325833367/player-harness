@@ -207,6 +207,9 @@ struct PlayerBridgeConfig {
     /// Optional path for the cross-match global log (`global_log.jsonl`).
     #[serde(default)]
     global_log: Option<String>,
+    /// Optional cap on completed matches before exiting cleanly (with WAL checkpoint).
+    #[serde(default)]
+    max_matches: Option<u64>,
 }
 
 fn default_max_semantic_memories() -> usize {
@@ -310,6 +313,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let test_brains = args.iter().any(|a| a == "--test-brains");
     let start_offline = args.iter().any(|a| a == "--start-offline");
     let max_ticks = arg_value(&args, "--max-ticks").and_then(|s| s.parse::<u64>().ok());
+    let max_matches_override = arg_value(&args, "--max-matches").and_then(|s| s.parse::<u64>().ok());
 
     load_env_file(Path::new(&env_file))?;
 
@@ -490,6 +494,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .or_else(|| default_log_parent.as_ref().map(|p| p.join("global_log.jsonl")));
     let mut match_ledger = MatchLedgerTracker::new(matches_dir, global_log_path);
+    let effective_max_matches = max_matches_override.or(cfg.max_matches);
+    let mut completed_matches: u64 = 0;
     let mut tick: u64 = 0;
     let mut last_loop_sig = String::new();
     let mut repeat_count: u32 = 0;
@@ -563,6 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut turn_outcome = TurnCadenceOutcome::PassiveWait;
         let mut suggested_wait_ms: Option<u64> = None;
         let mut in_terminal_scene = false;
+        let mut in_active_gameplay_scene = false;
         let mut match_just_closed = false;
         let mut closed_match_kpi: Option<SessionKpiAccumulator> = None;
         let mut pending_control: Option<SessionControlCommand> = None;
@@ -649,6 +656,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
             in_terminal_scene = active_scene_opt
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
+            in_active_gameplay_scene = active_scene_opt
+                .is_some_and(|s| cfg.stall_guard.active_gameplay_scenes.iter().any(|g| g == s));
             if in_terminal_scene {
                 current.session.set_active_stance(None).await;
             } else if reflected_in_terminal_scene
@@ -693,33 +702,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pending_kpi_handles.clear();
                 }
                 MatchSceneTransition::Closed(closed) => {
-                    match_just_closed = true;
-                    closed_match_kpi = Some(session_kpi.clone());
+                    let substantive =
+                        should_count_closed_match(session_kpi.ticks, closed.notes_rev);
                     current.session.set_active_stance(None).await;
-                    if let Some(ref notes) = closed.final_notes {
-                        let excerpt: String = notes.chars().take(500).collect();
-                        let summary = format!(
-                            "[Match {} ended ({}, notes_rev={})] {}",
-                            closed.match_id, closed.reason, closed.notes_rev, excerpt
-                        );
-                        if let Ok(mem) = player.memory.lock() {
-                            let _ = mem.save_memory_scoped(
-                                MemoryScope::Game(current.session.manifest.game_id.clone()),
-                                &current.session.manifest.game_id,
-                                MemoryLayer::Episodic,
-                                Provenance::SelfReflection,
-                                "match_summary",
-                                &summary,
-                                0.7,
+                    if substantive {
+                        match_just_closed = true;
+                        completed_matches = completed_matches.saturating_add(1);
+                        closed_match_kpi = Some(session_kpi.clone());
+                        if let Some(ref notes) = closed.final_notes {
+                            let excerpt: String = notes.chars().take(500).collect();
+                            let summary = format!(
+                                "[Match {} ended ({}, notes_rev={})] {}",
+                                closed.match_id, closed.reason, closed.notes_rev, excerpt
                             );
+                            if let Ok(mem) = player.memory.lock() {
+                                let _ = mem.save_memory_scoped(
+                                    MemoryScope::Game(current.session.manifest.game_id.clone()),
+                                    &current.session.manifest.game_id,
+                                    MemoryLayer::Episodic,
+                                    Provenance::SelfReflection,
+                                    "match_summary",
+                                    &summary,
+                                    0.7,
+                                );
+                            }
                         }
+                        tracing::info!(
+                            match_id = %closed.match_id,
+                            reason = %closed.reason,
+                            notes_rev = closed.notes_rev,
+                            "archived completed match to global_log and SQLite episodic ledger"
+                        );
+                    } else {
+                        tracing::info!(
+                            match_id = %closed.match_id,
+                            ticks = session_kpi.ticks,
+                            notes_rev = closed.notes_rev,
+                            "ignoring transient short scene flicker for max_matches and consolidation"
+                        );
                     }
-                    tracing::info!(
-                        match_id = %closed.match_id,
-                        reason = %closed.reason,
-                        notes_rev = closed.notes_rev,
-                        "archived completed match to global_log and SQLite episodic ledger"
-                    );
                     session_kpi.reset_for_next_session();
                     pending_kpi_handles.clear();
                 }
@@ -759,9 +780,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "state_version": obs.state_version,
                 "trusted_meta": obs.trusted_meta,
                 "action_specs": action_specs,
-                "available_cartridges": catalog.summary_for_brain(),
-                "lifecycle_hint": "You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."
             });
+            let available_cartridges = catalog.summary_for_brain();
+            if available_cartridges.len() > 1
+                && let Some(obj) = trusted_ctx.as_object_mut()
+            {
+                obj.insert("available_cartridges".into(), json!(available_cartridges));
+                obj.insert(
+                    "lifecycle_hint".into(),
+                    json!("You may set session_control to {\"op\":\"unmount\",\"reason\":\"...\"} to log out, or {\"op\":\"switch\",\"game_id\":\"...\",\"reason\":\"...\"} to switch to another available cartridge."),
+                );
+            }
             if !recent_action_outcomes.is_empty()
                 && let Some(obj) = trusted_ctx.as_object_mut()
             {
@@ -1590,6 +1619,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if shutdown.load(Ordering::Acquire) || max_ticks.is_some_and(|limit| tick >= limit) {
             break;
         }
+        if effective_max_matches.is_some_and(|limit| completed_matches >= limit) {
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while consolidating.load(Ordering::Acquire)
+                && !shutdown.load(Ordering::Acquire)
+                && tokio::time::Instant::now() < drain_deadline
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            tracing::info!(
+                completed_matches,
+                "reached max_matches limit; exiting autonomous loop cleanly"
+            );
+            break;
+        }
 
         // Fix event swallowing: if ANY OGAP event arrived during observe/deliberate/settle,
         // skip the idle/backoff sleep (keeping a 100ms anti-spin floor) and re-observe immediately!
@@ -1611,24 +1654,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .idle_tick_interval_ms
             .unwrap_or(cfg.tick_interval_ms)
             .max(active_ms);
-        let sleep_ms = if mounted.is_none() {
-            cfg.stall_guard.max_backoff_ms.max(idle_ms)
-        } else if repeat_count >= cfg.stall_guard.repeat_threshold {
-            let shift = (repeat_count - cfg.stall_guard.repeat_threshold + 1).min(5);
-            idle_ms
-                .saturating_mul(1u64 << shift)
-                .min(cfg.stall_guard.max_backoff_ms)
-        } else if let Some(hint_ms) = suggested_wait_ms
-            && hint_ms > 0
-            && matches!(
-                turn_outcome,
-                TurnCadenceOutcome::Productive | TurnCadenceOutcome::PassiveWait
-            )
-        {
-            hint_ms.clamp(active_ms, 15_000)
-        } else {
-            compute_cadence_sleep_ms(turn_outcome, consecutive_fail_turns, active_ms, idle_ms)
-        };
+        let sleep_ms = compute_post_turn_sleep_ms(PostTurnSleepInput {
+            mounted: mounted.is_some(),
+            in_active_gameplay_scene,
+            repeat_count,
+            repeat_threshold: cfg.stall_guard.repeat_threshold,
+            max_backoff_ms: cfg.stall_guard.max_backoff_ms,
+            turn_outcome,
+            consecutive_fail_turns,
+            suggested_wait_ms,
+            active_ms,
+            idle_ms,
+        });
         if sleep_ms > cfg.tick_interval_ms {
             tracing::info!(
                 repeat_count,
@@ -2151,6 +2188,58 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == key)
         .map(|w| w[1].clone())
+}
+
+struct PostTurnSleepInput {
+    mounted: bool,
+    in_active_gameplay_scene: bool,
+    repeat_count: u32,
+    repeat_threshold: u32,
+    max_backoff_ms: u64,
+    turn_outcome: TurnCadenceOutcome,
+    consecutive_fail_turns: u32,
+    suggested_wait_ms: Option<u64>,
+    active_ms: u64,
+    idle_ms: u64,
+}
+
+fn should_count_closed_match(ticks: u64, notes_rev: u64) -> bool {
+    ticks >= 5 || notes_rev > 0
+}
+
+fn compute_post_turn_sleep_ms(inp: PostTurnSleepInput) -> u64 {
+    if !inp.mounted {
+        return inp.max_backoff_ms.max(inp.idle_ms);
+    }
+    // Generic anti-burn guard: on idle static non-gameplay / terminal screens, shift to a 5-min
+    // pure-event wait (still waking instantly on any incoming OGAP event).
+    if !inp.in_active_gameplay_scene
+        && inp.repeat_count >= 5
+        && inp.turn_outcome == TurnCadenceOutcome::PassiveWait
+    {
+        return 300_000;
+    }
+    if inp.repeat_count >= inp.repeat_threshold {
+        let shift = (inp.repeat_count - inp.repeat_threshold + 1).min(5);
+        inp.idle_ms
+            .saturating_mul(1u64 << shift)
+            .min(inp.max_backoff_ms)
+    } else if let Some(hint_ms) = inp.suggested_wait_ms
+        && hint_ms > 0
+        && matches!(
+            inp.turn_outcome,
+            TurnCadenceOutcome::Productive | TurnCadenceOutcome::PassiveWait
+        )
+    {
+        hint_ms.clamp(inp.active_ms, 15_000)
+    } else {
+        compute_cadence_sleep_ms(
+            inp.turn_outcome,
+            inp.consecutive_fail_turns,
+            inp.active_ms,
+            inp.idle_ms,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2936,5 +3025,48 @@ mod tests {
         assert_eq!(ended["payload"]["kpi"]["actions_failed"], json!(0));
         assert_eq!(ended["payload"]["kpi"]["slow_tokens_total"], json!(12_000));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_gameplay_static_screen_enters_five_minute_anti_burn_wait() {
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: false,
+                repeat_count: 5,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::PassiveWait,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(15_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            300_000
+        );
+        // Active gameplay scenes stay responsive even with high repeat_count.
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: true,
+                repeat_count: 5,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::PassiveWait,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(12_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            30_000
+        );
+    }
+
+    #[test]
+    fn should_count_closed_match_filters_transient_flickers() {
+        assert!(!should_count_closed_match(1, 0));
+        assert!(!should_count_closed_match(4, 0));
+        assert!(should_count_closed_match(5, 0));
+        assert!(should_count_closed_match(1, 1));
     }
 }
