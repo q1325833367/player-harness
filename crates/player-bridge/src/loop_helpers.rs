@@ -923,6 +923,18 @@ impl MatchLedgerTracker {
         }
     }
 
+    pub fn active_notes_rev(&self) -> u64 {
+        self.notes_rev
+    }
+
+    pub fn discard_active_match(&mut self) {
+        self.active_match_id = None;
+        self.active_match_dir = None;
+        self.active_notes = None;
+        self.notes_rev = 0;
+        self.non_match_streak = 0;
+    }
+
     pub fn record_match_tick(&self, entry: Value) {
         if let Some(ref dir) = self.active_match_dir {
             Self::append_jsonl(&dir.join("match.jsonl"), &entry);

@@ -1790,7 +1790,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "process_exit"
         };
         signals.drain_pending_kpi(&mut pending_kpi_handles, &mut session_kpi);
-        match_ledger.close_active_match(&m.session.manifest.game_id, reason, &session_kpi);
+        if should_count_closed_match(session_kpi.ticks, match_ledger.active_notes_rev()) {
+            match_ledger.close_active_match(&m.session.manifest.game_id, reason, &session_kpi);
+        } else {
+            tracing::info!(
+                ticks = session_kpi.ticks,
+                notes_rev = match_ledger.active_notes_rev(),
+                reason,
+                "discarding transient 1-tick/empty active match on shutdown"
+            );
+            match_ledger.discard_active_match();
+        }
         let _ = m.session.graceful_disconnect(reason).await;
         m.notif_task.abort();
     }
@@ -3475,6 +3485,38 @@ mod tests {
         assert!(should_count_closed_match(2, 1));
         assert!(!should_count_closed_match(4, 0));
         assert!(should_count_closed_match(5, 0));
+    }
+
+    #[test]
+    fn discard_active_match_prevents_ghost_process_exit_record() {
+        let dir = std::env::temp_dir().join(format!("pb_discard_{}", Uuid::new_v4()));
+        let global_log = dir.join("global_log.jsonl");
+        let mut tracker =
+            MatchLedgerTracker::new(Some(dir.join("matches")), Some(global_log.clone()));
+        let kpi = SessionKpiAccumulator {
+            ticks: 1,
+            ..SessionKpiAccumulator::default()
+        };
+        let _ = tracker.observe_scene_transition(
+            "g",
+            Some("in_match"),
+            false,
+            &[],
+            &kpi,
+        );
+        assert!(tracker.active_match_id().is_some());
+        if should_count_closed_match(kpi.ticks, tracker.active_notes_rev()) {
+            tracker.close_active_match("g", "process_exit", &kpi);
+        } else {
+            tracker.discard_active_match();
+        }
+        assert!(tracker.active_match_id().is_none());
+        let log_txt = std::fs::read_to_string(&global_log).unwrap_or_default();
+        assert!(
+            !log_txt.contains("match_ended"),
+            "1-tick shutdown must not emit ghost match_ended: {log_txt}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
