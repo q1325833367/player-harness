@@ -605,6 +605,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut suggested_wait_ms: Option<u64> = None;
         let mut in_terminal_scene = false;
         let mut in_active_gameplay_scene = false;
+        let mut in_prep_phase = false;
+        let mut in_early_arena_no_shop = false;
+        let mut needs_immediate_followup = false;
         let mut match_just_closed = false;
         let mut closed_match_kpi: Option<SessionKpiAccumulator> = None;
         let mut pending_control: Option<SessionControlCommand> = None;
@@ -693,6 +696,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .is_some_and(|s| cfg.stall_guard.terminal_scenes.iter().any(|t| t == s));
             in_active_gameplay_scene = active_scene_opt
                 .is_some_and(|s| cfg.stall_guard.active_gameplay_scenes.iter().any(|g| g == s));
+            in_prep_phase = obs.trusted_meta.get("shop_open").and_then(Value::as_bool)
+                == Some(true)
+                && obs.trusted_meta.get("in_combat").and_then(Value::as_bool) != Some(true);
+            in_early_arena_no_shop =
+                obs.trusted_meta.get("in_match_view").and_then(Value::as_str)
+                    == Some("carousel_or_arena");
+            needs_immediate_followup =
+                obs.trusted_meta.get("under_deployed").and_then(Value::as_bool) == Some(true)
+                    || obs
+                        .trusted_meta
+                        .get("floor_loot_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0;
             if in_terminal_scene {
                 current.session.set_active_stance(None).await;
             } else if reflected_in_terminal_scene
@@ -1700,6 +1717,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sleep_ms = compute_post_turn_sleep_ms(PostTurnSleepInput {
             mounted: mounted.is_some(),
             in_active_gameplay_scene,
+            in_prep_phase,
+            in_early_arena_no_shop,
+            needs_immediate_followup,
             repeat_count,
             repeat_threshold: cfg.stall_guard.repeat_threshold,
             max_backoff_ms: cfg.stall_guard.max_backoff_ms,
@@ -2246,6 +2266,9 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
 struct PostTurnSleepInput {
     mounted: bool,
     in_active_gameplay_scene: bool,
+    in_prep_phase: bool,
+    in_early_arena_no_shop: bool,
+    needs_immediate_followup: bool,
     repeat_count: u32,
     repeat_threshold: u32,
     max_backoff_ms: u64,
@@ -2635,6 +2658,11 @@ fn compute_post_turn_sleep_ms(inp: PostTurnSleepInput) -> u64 {
     {
         return 300_000;
     }
+    if inp.in_prep_phase
+        && (inp.turn_outcome == TurnCadenceOutcome::Productive || inp.needs_immediate_followup)
+    {
+        return inp.active_ms;
+    }
     if inp.repeat_count >= inp.repeat_threshold {
         let shift = (inp.repeat_count - inp.repeat_threshold + 1).min(5);
         inp.idle_ms
@@ -2647,7 +2675,12 @@ fn compute_post_turn_sleep_ms(inp: PostTurnSleepInput) -> u64 {
             TurnCadenceOutcome::Productive | TurnCadenceOutcome::PassiveWait
         )
     {
-        hint_ms.clamp(inp.active_ms, 15_000)
+        let cap_ms = if inp.in_early_arena_no_shop {
+            2_500
+        } else {
+            15_000
+        };
+        hint_ms.clamp(inp.active_ms, cap_ms)
     } else {
         compute_cadence_sleep_ms(
             inp.turn_outcome,
@@ -3449,6 +3482,9 @@ mod tests {
             compute_post_turn_sleep_ms(PostTurnSleepInput {
                 mounted: true,
                 in_active_gameplay_scene: false,
+                in_prep_phase: false,
+                in_early_arena_no_shop: false,
+                needs_immediate_followup: false,
                 repeat_count: 5,
                 repeat_threshold: 3,
                 max_backoff_ms: 30_000,
@@ -3465,6 +3501,9 @@ mod tests {
             compute_post_turn_sleep_ms(PostTurnSleepInput {
                 mounted: true,
                 in_active_gameplay_scene: true,
+                in_prep_phase: false,
+                in_early_arena_no_shop: false,
+                needs_immediate_followup: false,
                 repeat_count: 5,
                 repeat_threshold: 3,
                 max_backoff_ms: 30_000,
@@ -3476,6 +3515,114 @@ mod tests {
             }),
             30_000
         );
+    }
+
+    #[test]
+    fn post_turn_sleep_never_long_sleeps_in_productive_prep_or_early_intro() {
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: true,
+                in_prep_phase: true,
+                in_early_arena_no_shop: false,
+                needs_immediate_followup: false,
+                repeat_count: 0,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::Productive,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(12_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            450
+        );
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: true,
+                in_prep_phase: true,
+                in_early_arena_no_shop: false,
+                needs_immediate_followup: true,
+                repeat_count: 0,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::PassiveWait,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(12_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            450
+        );
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: true,
+                in_prep_phase: false,
+                in_early_arena_no_shop: true,
+                needs_immediate_followup: false,
+                repeat_count: 0,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::PassiveWait,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(8_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            2_500
+        );
+        assert_eq!(
+            compute_post_turn_sleep_ms(PostTurnSleepInput {
+                mounted: true,
+                in_active_gameplay_scene: true,
+                in_prep_phase: false,
+                in_early_arena_no_shop: false,
+                needs_immediate_followup: false,
+                repeat_count: 0,
+                repeat_threshold: 3,
+                max_backoff_ms: 30_000,
+                turn_outcome: TurnCadenceOutcome::PassiveWait,
+                consecutive_fail_turns: 0,
+                suggested_wait_ms: Some(12_000),
+                active_ms: 450,
+                idle_ms: 7_000,
+            }),
+            12_000
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_budget_scales_buy_xp_and_roll_and_buy_args() {
+        let hs = MockOgapPlugin::new()
+            .handshake(harness_core::ogap::HandshakeParams {
+                protocol_ver: harness_core::ogap::OGAP_PROTOCOL_VERSION.into(),
+                auth: PlayerAuth {
+                    kind: PlayerAuthKind::PlayerCredentials,
+                    account_id: "tester".into(),
+                    secret: "secret".into(),
+                },
+                resume_session_id: None,
+                last_acked_seq: None,
+            })
+            .await
+            .unwrap();
+        let xp_budget = compute_settle_budget_ms_with_args(
+            &hs.manifest,
+            &[("h1".into(), "buy_xp".into())],
+            &[json!({ "times": 8 }).as_object().unwrap().clone()],
+        );
+        assert!(xp_budget >= 5_500, "expected buy_xp(8) budget >= 5500ms, got {xp_budget}");
+        let rb_budget = compute_settle_budget_ms_with_args(
+            &hs.manifest,
+            &[("h2".into(), "roll_and_buy".into())],
+            &[json!({ "max_rolls": 10, "pre_sell_slots": ["B1", "B2"] })
+                .as_object()
+                .unwrap()
+                .clone()],
+        );
+        assert!(rb_budget >= 12_000, "expected roll_and_buy(10, 2 sells) budget >= 12000ms, got {rb_budget}");
     }
 
     #[test]

@@ -134,7 +134,7 @@ pub(crate) fn compute_settle_budget_ms_with_args(
                 .action_spec(action_name)
                 .and_then(|s| s.estimated_duration_ms)
                 .unwrap_or(500);
-            let arg_dur = accepted_args
+            let mut arg_dur = accepted_args
                 .get(i)
                 .and_then(|m| {
                     m.get("duration_ms")
@@ -142,6 +142,26 @@ pub(crate) fn compute_settle_budget_ms_with_args(
                         .and_then(Value::as_u64)
                 })
                 .unwrap_or(0);
+            if let Some(args) = accepted_args.get(i) {
+                match action_name.as_str() {
+                    "buy_xp" => {
+                        let times = args.get("times").and_then(Value::as_u64).unwrap_or(1).clamp(1, 15);
+                        if times > 1 {
+                            arg_dur = arg_dur.max(times * 600 + 600);
+                        }
+                    }
+                    "roll_and_buy" => {
+                        let rolls = args.get("max_rolls").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20);
+                        let pre_sells = args
+                            .get("pre_sell_slots")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                            .unwrap_or(0);
+                        arg_dur = arg_dur.max(rolls * 900 + pre_sells * 500 + 2_000);
+                    }
+                    _ => {}
+                }
+            }
             manifest_est.max(arg_dur).saturating_add(150)
         })
         .sum();
